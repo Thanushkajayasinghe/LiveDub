@@ -5,28 +5,26 @@
     android:layout_height="match_parent"
     android:background="@drawable/bg_glass_backdrop">
 
-    <!-- Glass Top URL & Action Bar -->
+    <!-- Glass Top URL Bar & 4-Tab Nav Strip -->
     <LinearLayout
         android:id="@+id/topBar"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:orientation="vertical"
         android:paddingHorizontal="12dp"
         android:paddingTop="10dp"
-        android:paddingBottom="8dp"
+        android:paddingBottom="6dp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
         <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="42dp"
-            android:layout_weight="1"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
             android:background="@drawable/bg_glass_pill"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="14dp"
+            android:paddingStart="16dp"
             android:paddingEnd="6dp">
 
             <EditText
@@ -48,72 +46,127 @@
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
+                android:paddingHorizontal="10dp"
                 android:text="Paste"
-                android:textColor="@color/accent_blue"
-                android:textSize="12sp" />
+                android:textColor="#38BDF8"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                app:backgroundTint="#1F38BDF8"
+                app:cornerRadius="16dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnGo"
-                style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="32dp"
+                android:background="@drawable/bg_grad_go"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
+                android:paddingHorizontal="14dp"
                 android:text="Go"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                app:backgroundTint="@null" />
         </LinearLayout>
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnHome"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:layout_marginStart="2dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="5dp"
-            android:text="Home"
-            android:textColor="@color/text_primary"
-            android:textSize="11sp" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnHistory"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="5dp"
-            android:text="Hist"
-            android:textColor="@color/text_secondary"
-            android:textSize="11sp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnHome"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_nav_tab_active"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="2dp"
+                android:paddingVertical="4dp"
+                android:text="Home"
+                android:textColor="@color/text_primary"
+                android:textSize="11sp"
+                app:backgroundTint="@null"
+                app:icon="@drawable/ic_nav_home"
+                app:iconGravity="top"
+                app:iconPadding="2dp"
+                app:iconSize="18dp"
+                app:iconTint="#A78BFA" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnWishlist"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="5dp"
-            android:text="Wish"
-            android:textColor="@color/accent_blue"
-            android:textSize="11sp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnHistory"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginHorizontal="2dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="2dp"
+                android:paddingVertical="4dp"
+                android:text="History"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                app:icon="@drawable/ic_nav_history"
+                app:iconGravity="top"
+                app:iconPadding="2dp"
+                app:iconSize="18dp"
+                app:iconTint="#38BDF8" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSettings"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="5dp"
-            android:text="Set"
-            android:textColor="@color/text_secondary"
-            android:textSize="11sp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnWishlist"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginHorizontal="2dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="2dp"
+                android:paddingVertical="4dp"
+                android:text="Wishlist"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                app:icon="@drawable/ic_nav_wishlist"
+                app:iconGravity="top"
+                app:iconPadding="2dp"
+                app:iconSize="18dp"
+                app:iconTint="#F472B6" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSettings"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="4dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="2dp"
+                android:paddingVertical="4dp"
+                android:text="Settings"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                app:icon="@drawable/ic_nav_settings"
+                app:iconGravity="top"
+                app:iconPadding="2dp"
+                app:iconSize="18dp"
+                app:iconTint="#FBBF24" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Video-Only Player Frame with Glass Empty State & On-Video Captions -->
@@ -123,7 +176,7 @@
         android:layout_height="0dp"
         android:layout_marginHorizontal="12dp"
         android:layout_marginBottom="10dp"
-        android:background="@drawable/bg_glass_card"
+        android:background="@android:color/transparent"
         android:clipToOutline="true"
         app:layout_constraintBottom_toTopOf="@id/bottomCard"
         app:layout_constraintEnd_toEndOf="parent"
@@ -136,60 +189,79 @@
             android:layout_height="match_parent"
             android:background="#000000" />
 
-        <!-- Attractive Glassmorphism Home Page (with Recent 3 Played Videos) -->
+        <!-- Cosmic Glassmorphism Home Page (Hero + Continue Watching) -->
         <ScrollView
             android:id="@+id/emptyState"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@drawable/bg_glass_card"
+            android:background="@android:color/transparent"
             android:fillViewport="true">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_horizontal"
                 android:orientation="vertical"
-                android:padding="20dp">
+                android:padding="4dp">
 
-                <TextView
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="LiveDub"
-                    android:textColor="@color/text_primary"
-                    android:textSize="24sp"
-                    android:textStyle="bold" />
+                    android:background="@drawable/bg_glass_card"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="20dp"
+                    android:paddingVertical="22dp">
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:gravity="center"
-                    android:text="Share a video from YouTube or paste a link below"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
+                    <TextView
+                        android:id="@+id/tvBrandTitle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="LiveDub"
+                        android:textColor="#A78BFA"
+                        android:textSize="28sp"
+                        android:textStyle="bold" />
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnEmptyPaste"
-                    android:layout_width="wrap_content"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="14dp"
-                    android:paddingHorizontal="22dp"
-                    android:text="Paste from Clipboard"
-                    android:textColor="@color/text_primary"
-                    android:textSize="13sp"
-                    app:backgroundTint="@color/accent_blue"
-                    app:cornerRadius="22dp" />
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center"
+                        android:text="Share a video from YouTube or paste a link"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <com.livedub.app.WaveformView
+                        android:id="@+id/waveformView"
+                        android:layout_width="116dp"
+                        android:layout_height="36dp"
+                        android:layout_marginTop="14dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnEmptyPaste"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="16dp"
+                        android:paddingHorizontal="24dp"
+                        android:text="Paste from clipboard"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold"
+                        app:backgroundTint="#3B2B68"
+                        app:cornerRadius="22dp"
+                        app:strokeColor="#4D8B5CF6"
+                        app:strokeWidth="1dp" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/tvRecentHeader"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="22dp"
+                    android:layout_marginTop="16dp"
                     android:layout_marginBottom="8dp"
-                    android:text="Continue Watching"
+                    android:paddingHorizontal="4dp"
+                    android:text="Continue watching"
                     android:textColor="@color/text_primary"
-                    android:textSize="14sp"
+                    android:textSize="15sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
 
@@ -262,7 +334,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"
                     android:text="Close"
-                    android:textColor="@color/accent_blue"
+                    android:textColor="#38BDF8"
                     android:textSize="12sp" />
             </LinearLayout>
 
@@ -320,7 +392,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
                         android:text="Close"
-                        android:textColor="@color/accent_blue"
+                        android:textColor="#38BDF8"
                         android:textSize="12sp" />
                 </LinearLayout>
 
@@ -373,11 +445,53 @@
                     android:layout_width="match_parent"
                     android:layout_height="44dp"
                     android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_grad_start"
                     android:text="Save Server Settings"
-                    android:textColor="@color/text_primary"
+                    android:textColor="#FFFFFF"
                     android:textSize="13sp"
-                    app:backgroundTint="@color/accent_blue"
-                    app:cornerRadius="22dp" />
+                    android:textStyle="bold"
+                    app:backgroundTint="@null" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:text="Dubbing &amp; Subtitle Language"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnTargetEn"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="English (Default)"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/accent_blue"
+                        app:cornerRadius="20dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnTargetSi"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="Sinhala (Spoken)"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp"
+                        app:backgroundTint="#26FFFFFF"
+                        app:cornerRadius="20dp" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/tvCacheSizeInfo"
@@ -448,7 +562,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"
                     android:text="Close"
-                    android:textColor="@color/accent_blue"
+                    android:textColor="#38BDF8"
                     android:textSize="12sp" />
             </LinearLayout>
 
@@ -613,8 +727,9 @@
                 android:minWidth="0dp"
                 android:paddingHorizontal="6dp"
                 android:text="+Wish"
-                android:textColor="@color/accent_blue"
-                android:textSize="11sp" />
+                android:textColor="#F43F5E"
+                android:textSize="11sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
         <!-- Collapsible Glass Audio Mixer -->
@@ -857,26 +972,26 @@
                 android:layout_height="46dp"
                 android:layout_marginEnd="8dp"
                 android:layout_weight="1"
+                android:background="@drawable/bg_grad_start"
                 android:text="Start Dubbing"
-                android:textColor="@color/text_primary"
+                android:textColor="#FFFFFF"
                 android:textSize="14sp"
                 android:textStyle="bold"
-                app:backgroundTint="@color/accent_blue"
-                app:cornerRadius="23dp" />
+                app:backgroundTint="@null" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnBubbleMode"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="46dp"
+                android:background="@drawable/bg_outline_cyan"
                 android:minWidth="0dp"
-                android:paddingHorizontal="16dp"
+                android:paddingHorizontal="18dp"
                 android:text="Bubble"
-                android:textColor="@color/text_primary"
+                android:textColor="#22D3EE"
                 android:textSize="13sp"
                 android:textStyle="bold"
-                app:backgroundTint="#26FFFFFF"
-                app:cornerRadius="23dp" />
+                app:backgroundTint="@null" />
         </LinearLayout>
 
     </LinearLayout>

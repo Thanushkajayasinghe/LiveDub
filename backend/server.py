@@ -83,8 +83,64 @@ VOICES = [
     {"id": "en-US-EmmaNeural", "name": "Emma (US Female)", "gender": "Female"},
     {"id": "en-US-JennyNeural", "name": "Jenny (US Female)", "gender": "Female"},
     {"id": "en-GB-SoniaNeural", "name": "Sonia (UK Female)", "gender": "Female"},
+    {"id": "si-LK-SameeraNeural", "name": "Sameera (Sinhala Male)", "gender": "Male"},
+    {"id": "si-LK-ThiliniNeural", "name": "Thilini (Sinhala Female)", "gender": "Female"},
 ]
 VALID_VOICE_IDS = {v["id"] for v in VOICES}
+FEMALE_VOICE_IDS = {v["id"] for v in VOICES if v["gender"] == "Female"}
+
+
+def _normalize_target_lang(val: Optional[str]) -> str:
+    return "si" if (val or "").strip().lower().startswith("si") else "en"
+
+
+def _voice_cache_key(voice: str, target_lang: str) -> str:
+    return f"{voice}_si" if target_lang == "si" and not voice.startswith("si-") else voice
+
+
+def _resolve_tts_voice(voice: str, target_lang: str) -> str:
+    if target_lang == "si" and voice != "auto" and not voice.startswith("si-"):
+        return "si-LK-ThiliniNeural" if voice in FEMALE_VOICE_IDS else "si-LK-SameeraNeural"
+    return voice
+
+
+def _spoken_target_instruction(target_lang: str) -> str:
+    if target_lang == "si":
+        return (
+            "natural, everyday spoken Sri Lankan Sinhala (කතා කරන සිංහල / colloquial conversational style) "
+            "written 100% in Sinhala Unicode script (සිංහල අකුරු ONLY). "
+            "NEVER use formal written/textbook Sinhala, NEVER use romanized Singlish, and NEVER mix English words "
+            "(transliterate names and loanwords into Sinhala script). Use everyday spoken pronouns (ඔයා, එයා, මම, අපි) "
+            "and spoken endings (යන්නෙ, කරන්නම්, එපා, නේද, හරිද)"
+        )
+    return (
+        "natural, concise spoken English. NEVER output censored asterisks like s**t or [ __ ] — "
+        "always use natural speakable words (e.g. crap, damn, heck) so text-to-speech reads them smoothly"
+    )
+
+
+def _clean_censored_text(text: str) -> str:
+    if not text:
+        return text
+    replacements = [
+        (r"\[\s*_+\s*\]", "crap"),
+        (r"\bf\*+k(?:ing|ed|er|s)?\b", "freaking"),
+        (r"\bs\*+t\b", "crap"),
+        (r"\bsh\*t\b", "crap"),
+        (r"\bb\*+h\b", "jerk"),
+        (r"\ba\*+hole\b", "jerk"),
+        (r"\ba\*+\b", "butt"),
+        (r"\bd\*+n\b", "damn"),
+    ]
+    out = text
+    for pat, rep in replacements:
+        out = re.sub(pat, rep, out, flags=re.IGNORECASE)
+    out = out.replace("*", "")
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def _has_sinhala(text: str) -> bool:
+    return any("\u0d80" <= ch <= "\u0dff" for ch in text)
 
 EMOTION_PROSODY = {
     "angry": ("+10%", "+5Hz", "+15%"),
@@ -115,6 +171,7 @@ class VideoSession:
     language_name: str
     available_languages: List[dict]
     cues: List[CueItem]
+    target_lang: str = "en"
     target_voice: str = "en-US-AndrewNeural"
     focus_index: int = 0
     is_audio_fallback: bool = False
@@ -251,13 +308,15 @@ async def transcribe_audio_chunk_with_gemini(
     slice_path.unlink(missing_ok=True)
 
     client = genai.Client(api_key=GEMINI_API_KEY)
+    target_desc = _spoken_target_instruction(session.target_lang)
+    out_key = "si" if session.target_lang == "si" else "en"
     prompt = (
         "Listen to this audio clip and transcribe spoken dialogue into timed segments. "
         "Return ONLY a JSON array of objects with keys:\n"
         "- 's': start offset in seconds from the beginning of this clip (number)\n"
         "- 'd': duration in seconds (number)\n"
         "- 'src': original spoken language text (string)\n"
-        "- 'en': concise, natural spoken English translation (string)\n"
+        f"- '{out_key}': concise, {target_desc} translation (string)\n"
         "If there is no speech (only music/silence), return []."
     )
 
@@ -281,7 +340,7 @@ async def transcribe_audio_chunk_with_gemini(
     for item in parsed:
         if not isinstance(item, dict):
             continue
-        en = str(item.get("en", "")).strip()
+        en = str(item.get(out_key) or item.get("en") or "").strip()
         src = str(item.get("src", "")).strip() or en
         if not en:
             continue
@@ -325,13 +384,14 @@ def _next_untranscribed_time(session: VideoSession, from_sec: float, limit_sec: 
     return None
 
 
-def _session_cache_path(video_id: str) -> Path:
-    return CACHE_DIR / video_id / "session.json"
+def _session_cache_path(video_id: str, target_lang: str = "en") -> Path:
+    fname = "session_si.json" if target_lang == "si" else "session.json"
+    return CACHE_DIR / video_id / fname
 
 
 def save_session_to_disk(session: VideoSession):
     try:
-        path = _session_cache_path(session.video_id)
+        path = _session_cache_path(session.video_id, session.target_lang)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "video_id": session.video_id,
@@ -362,8 +422,10 @@ def save_session_to_disk(session: VideoSession):
         logger.warning("Failed to save session cache for %s: %s", session.video_id, exc)
 
 
-def load_session_from_disk(video_id: str, preferred_lang: Optional[str]) -> Optional[VideoSession]:
-    path = _session_cache_path(video_id)
+def load_session_from_disk(
+    video_id: str, preferred_lang: Optional[str], target_lang: str = "en"
+) -> Optional[VideoSession]:
+    path = _session_cache_path(video_id, target_lang)
     if not path.exists():
         return None
     try:
@@ -373,13 +435,17 @@ def load_session_from_disk(video_id: str, preferred_lang: Optional[str]) -> Opti
             return None
         cues = []
         for item in data.get("cues", []):
+            en_val = item.get("en")
+            if target_lang == "si" and isinstance(en_val, str) and en_val.strip():
+                if not _has_sinhala(en_val) and any(ch.isalpha() for ch in en_val):
+                    en_val = None
             cues.append(
                 CueItem(
                     index=int(item["i"]),
                     start=float(item["s"]),
                     duration=float(item["d"]),
                     source_text=str(item.get("src", "")),
-                    english_text=item.get("en"),
+                    english_text=en_val,
                     speaker_id=str(item.get("sp", "S1")),
                     gender=str(item.get("g", "male")),
                     emotion=str(item.get("em", "neutral")),
@@ -405,6 +471,7 @@ def load_session_from_disk(video_id: str, preferred_lang: Optional[str]) -> Opti
             language_name=data.get("language_name", lang_code),
             available_languages=data.get("available_languages", []),
             cues=cues,
+            target_lang=target_lang,
             is_audio_fallback=bool(data.get("is_audio_fallback", False)),
             transcribed_until=float(data.get("transcribed_until", 0.0)),
             transcribed_ranges=[
@@ -419,8 +486,11 @@ def load_session_from_disk(video_id: str, preferred_lang: Optional[str]) -> Opti
         return None
 
 
-def load_youtube_cues(video_id: str, preferred_lang: Optional[str] = None) -> VideoSession:
-    cached = load_session_from_disk(video_id, preferred_lang)
+def load_youtube_cues(
+    video_id: str, preferred_lang: Optional[str] = None, target_lang: str = "en"
+) -> VideoSession:
+    target_lang = _normalize_target_lang(target_lang)
+    cached = load_session_from_disk(video_id, preferred_lang, target_lang)
     if cached is not None:
         return cached
 
@@ -451,6 +521,7 @@ def load_youtube_cues(video_id: str, preferred_lang: Optional[str] = None) -> Vi
             language_name="Audio AI",
             available_languages=[{"code": "audio", "name": "Audio AI", "generated": True}],
             cues=[],
+            target_lang=target_lang,
             is_audio_fallback=True,
             audio_stream_url=stream_url,
         )
@@ -504,14 +575,14 @@ def load_youtube_cues(video_id: str, preferred_lang: Optional[str] = None) -> Vi
     if not raw_entries:
         raise HTTPException(status_code=404, detail="Caption track is empty")
 
-    is_already_english = chosen.language_code.lower().startswith("en")
+    is_already_target = chosen.language_code.lower().startswith(target_lang)
     cues = [
         CueItem(
             index=i,
             start=entry["start"],
             duration=entry["duration"],
             source_text=entry["text"],
-            english_text=entry["text"] if is_already_english else None,
+            english_text=_clean_censored_text(entry["text"]) if is_already_target else None,
         )
         for i, entry in enumerate(raw_entries)
     ]
@@ -522,6 +593,7 @@ def load_youtube_cues(video_id: str, preferred_lang: Optional[str] = None) -> Vi
         language_name=chosen.language,
         available_languages=available,
         cues=cues,
+        target_lang=target_lang,
     )
 
 
@@ -558,9 +630,9 @@ async def _call_gemini_with_retry(fn):
     raise last_exc
 
 
-def _gtx_translate(text: str) -> str:
+def _gtx_translate(text: str, target_lang: str = "en") -> str:
     params = urllib.parse.urlencode(
-        {"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text}
+        {"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": text}
     )
     url = f"https://translate.googleapis.com/translate_a/single?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -570,7 +642,8 @@ def _gtx_translate(text: str) -> str:
     return "".join(parts).strip()
 
 
-def _ollama_translate_list(texts: List[str]) -> List[str]:
+def _ollama_translate_list(texts: List[str], target_lang: str = "en") -> List[str]:
+    target_desc = _spoken_target_instruction(target_lang)
     payload = {
         "model": OLLAMA_MODEL,
         "stream": False,
@@ -579,7 +652,7 @@ def _ollama_translate_list(texts: List[str]) -> List[str]:
             {
                 "role": "user",
                 "content": (
-                    "Translate each string in the 'lines' array into natural, concise spoken English. "
+                    f"Translate each string in the 'lines' array into {target_desc}. "
                     "Return ONLY a JSON object with key 'en' containing an array of the exact same length, "
                     "with NO numbering or prefixes:\n"
                     + json.dumps({"lines": texts}, ensure_ascii=False)
@@ -609,7 +682,7 @@ def _ollama_translate_list(texts: List[str]) -> List[str]:
     return cleaned
 
 
-def _fallback_translate_sync(texts: List[str]) -> List[str]:
+def _fallback_translate_sync(texts: List[str], target_lang: str = "en") -> List[str]:
     if not texts:
         return []
     results = list(texts)
@@ -620,15 +693,15 @@ def _fallback_translate_sync(texts: List[str]) -> List[str]:
         translated = ""
         used_ollama = False
         try:
-            translated = _gtx_translate(joined)
+            translated = _gtx_translate(joined, target_lang)
         except Exception as exc:
             logger.warning("gtx fallback error (%s), trying GoogleTranslator", exc)
             try:
-                translated = GoogleTranslator(source="auto", target="en").translate(joined) or ""
+                translated = GoogleTranslator(source="auto", target=target_lang).translate(joined) or ""
             except Exception as exc2:
                 logger.warning("GoogleTranslator fallback error (%s), trying Ollama (%s)", exc2, OLLAMA_MODEL)
                 try:
-                    ollama_res = _ollama_translate_list(chunk)
+                    ollama_res = _ollama_translate_list(chunk, target_lang)
                     for idx, val in enumerate(ollama_res):
                         results[start + idx] = val
                     any_translated = True
@@ -665,7 +738,7 @@ def _parse_gemini_json_list(raw_text: str) -> list:
 
 
 async def translate_batch_with_gemini(
-    cues_batch: List[CueItem], source_language: str
+    cues_batch: List[CueItem], source_language: str, target_lang: str = "en"
 ) -> List[str]:
     if not GEMINI_API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
@@ -680,11 +753,13 @@ async def translate_batch_with_gemini(
         for c in cues_batch
     ]
 
+    target_desc = _spoken_target_instruction(target_lang)
+    out_key = "si" if target_lang == "si" else "en"
     prompt = (
-        f"Translate these {source_language} video subtitle lines into natural, concise spoken English "
-        "for voiceover dubbing. Keep each English line short enough to be spoken comfortably within "
+        f"Translate these {source_language} video subtitle lines into {target_desc} "
+        "for voiceover dubbing. Keep each translated line short enough to be spoken comfortably within "
         "its 'sec' duration. Preserve names and context across lines.\n"
-        "Return ONLY a JSON array of objects with keys 'i' (integer) and 'en' (string).\n\n"
+        f"Return ONLY a JSON array of objects with keys 'i' (integer) and '{out_key}' (string).\n\n"
         f"Lines:\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
@@ -694,27 +769,42 @@ async def translate_batch_with_gemini(
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.2,
+                temperature=0.15,
             ),
         )
 
     try:
         response = await _call_gemini_with_retry(_call)
         parsed = _parse_gemini_json_list(response.text or "[]")
-        mapping = {
-            int(item["i"]): str(item["en"]).strip()
-            for item in parsed
-            if isinstance(item, dict) and "i" in item and "en" in item
-        }
-        return [mapping.get(c.index, c.source_text) for c in cues_batch]
+        mapping = {}
+        for item in parsed:
+            if isinstance(item, dict) and "i" in item:
+                val = str(item.get(out_key) or item.get("en") or "").strip()
+                if val:
+                    mapping[int(item["i"])] = val
+        out = [mapping.get(c.index, "") for c in cues_batch]
+        if target_lang == "si":
+            # Fix any missed or untranslated Latin-only lines via gtx Sinhala fallback
+            for idx, c in enumerate(cues_batch):
+                if not out[idx] or (not _has_sinhala(out[idx]) and any(ch.isalpha() for ch in out[idx])):
+                    try:
+                        out[idx] = await asyncio.to_thread(_gtx_translate, c.source_text, "si")
+                    except Exception:
+                        out[idx] = out[idx] or c.source_text
+        else:
+            out = [out[idx] or c.source_text for idx, c in enumerate(cues_batch)]
+        return out
     except Exception as exc:
         logger.warning("Gemini unavailable (%s), using free GoogleTranslator fallback", exc)
         return await asyncio.to_thread(
-            _fallback_translate_sync, [c.source_text for c in cues_batch]
+            _fallback_translate_sync, [c.source_text for c in cues_batch], target_lang
         )
 
 
 async def render_tts_mp3(text: str, voice: str, out_path: Path, emotion: str = "neutral"):
+    text = _clean_censored_text(text)
+    if not text:
+        return
     if out_path.exists() and out_path.stat().st_size > 0:
         return
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -742,6 +832,8 @@ def _assign_voice_for_speaker(
     session: VideoSession, speaker_id: str, gender: str, multi_same_gender: bool
 ) -> str:
     is_female = gender.lower().startswith("f")
+    if session.target_lang == "si":
+        return "si-LK-ThiliniNeural" if is_female else "si-LK-SameeraNeural"
     pool = FEMALE_POOL if is_female else MALE_POOL
     if not multi_same_gender:
         # Keep 1 consistent male voice (Andrew) and 1 consistent female voice (Ava) across batches
@@ -793,6 +885,8 @@ async def analyze_and_translate_with_audio(
         for c in cues_batch
     ]
 
+    target_desc = _spoken_target_instruction(session.target_lang)
+    out_key = "si" if session.target_lang == "si" else "en"
     prompt = (
         f"Listen carefully to this audio clip. Each {session.language_name} subtitle line is spoken between "
         "'s' and 'e' seconds.\n"
@@ -801,7 +895,7 @@ async def analyze_and_translate_with_audio(
         "- 'speaker': consistent speaker ID within this clip ('S1', 'S2', ...)\n"
         "- 'gender': strictly 'male' (masculine/lower voice) or 'female' (feminine/higher voice) based on the voice you hear\n"
         "- 'emotion': one of 'neutral', 'angry', 'happy', 'sad', 'whisper'\n"
-        "- 'en': natural, concise spoken English translation fitting within 'sec' seconds\n"
+        f"- '{out_key}': {target_desc} translation fitting within 'sec' seconds\n"
         "Return ONLY a JSON array.\n\n"
         f"Lines:\n{json.dumps(payload, ensure_ascii=False)}"
     )
@@ -831,7 +925,13 @@ async def analyze_and_translate_with_audio(
     for c in cues_batch:
         info = by_idx.get(c.index)
         if info:
-            c.english_text = str(info.get("en", "")).strip() or c.source_text
+            val = str(info.get(out_key) or info.get("en") or "").strip()
+            if session.target_lang == "si" and (not val or (not _has_sinhala(val) and any(ch.isalpha() for ch in val))):
+                try:
+                    val = await asyncio.to_thread(_gtx_translate, c.source_text, "si")
+                except Exception:
+                    pass
+            c.english_text = val or c.source_text
             c.speaker_id = str(info.get("speaker", "S1")).strip() or "S1"
             c.gender = str(info.get("gender", "male")).strip().lower()
             emo = str(info.get("emotion", "neutral")).strip().lower()
@@ -863,7 +963,7 @@ async def process_cue_range(
                 to_translate = [c for c in slice_cues if c.english_text is None]
                 if to_translate:
                     translations = await translate_batch_with_gemini(
-                        to_translate, session.language_name
+                        to_translate, session.language_name, session.target_lang
                     )
                     for cue, en_text in zip(to_translate, translations):
                         cue.english_text = en_text
@@ -872,7 +972,7 @@ async def process_cue_range(
         if to_translate:
             try:
                 translations = await translate_batch_with_gemini(
-                    to_translate, session.language_name
+                    to_translate, session.language_name, session.target_lang
                 )
                 for cue, en_text in zip(to_translate, translations):
                     cue.english_text = en_text
@@ -890,12 +990,14 @@ async def process_cue_range(
     multi_male = len(male_speakers) > 1
     multi_female = len(female_speakers) > 1
 
+    voice_key = _voice_cache_key(voice, session.target_lang)
+
     async def _render_one(cue: CueItem):
-        if voice in cue.rendered_voices:
+        if voice_key in cue.rendered_voices:
             return
         text_en = (cue.english_text or "").strip()
         if not text_en or not any(ch.isalnum() for ch in text_en):
-            cue.rendered_voices.add(voice)
+            cue.rendered_voices.add(voice_key)
             return
         is_f = cue.gender.startswith("f")
         actual_voice = (
@@ -903,17 +1005,17 @@ async def process_cue_range(
                 session, cue.speaker_id, cue.gender, multi_female if is_f else multi_male
             )
             if voice == "auto"
-            else voice
+            else _resolve_tts_voice(voice, session.target_lang)
         )
         emotion = cue.emotion if voice == "auto" else "neutral"
-        mp3_path = CACHE_DIR / session.video_id / voice / f"{cue.index}.mp3"
+        mp3_path = CACHE_DIR / session.video_id / voice_key / f"{cue.index}.mp3"
         try:
             await render_tts_mp3(text_en, actual_voice, mp3_path, emotion=emotion)
-            cue.rendered_voices.add(voice)
+            cue.rendered_voices.add(voice_key)
         except Exception as exc:
             if "NoAudioReceived" in type(exc).__name__ or "NoAudioReceived" in str(exc):
                 logger.warning("Skipping TTS for cue %s (%r), keeping subtitle", cue.index, text_en)
-                cue.rendered_voices.add(voice)
+                cue.rendered_voices.add(voice_key)
             else:
                 raise
 
@@ -937,10 +1039,12 @@ async def rolling_worker(session: VideoSession):
             voice = session.target_voice
             focus = session.focus_index
 
+            voice_key = _voice_cache_key(voice, session.target_lang)
+
             limit = compute_window_end_index(session.cues, focus)
             next_start = None
             for idx in range(focus, limit):
-                if voice not in session.cues[idx].rendered_voices:
+                if voice_key not in session.cues[idx].rendered_voices:
                     next_start = idx
                     break
 
@@ -955,7 +1059,7 @@ async def rolling_worker(session: VideoSession):
                         ]
                         if untranslated:
                             translations = await translate_batch_with_gemini(
-                                untranslated, session.language_name
+                                untranslated, session.language_name, session.target_lang
                             )
                             for cue, en_text in zip(untranslated, translations):
                                 cue.english_text = en_text
@@ -1017,6 +1121,7 @@ class PrepareRequest(BaseModel):
     start_seconds: float = 0.0
     voice: str = "en-US-AndrewNeural"
     lang: Optional[str] = None
+    target_lang: str = "en"
 
 
 @app.get("/health")
@@ -1041,10 +1146,59 @@ async def get_voices(
 _RESOLVE_CACHE: Dict[str, dict] = {}
 
 
-def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional[dict]:
-    query = f"{title} {channel}".strip() if channel else title.strip()
-    if not query:
-        return None
+def _parse_duration_text(text: str) -> float:
+    parts = [p for p in text.strip().split(":") if p.isdigit()]
+    if not parts:
+        return 0.0
+    total = 0.0
+    for p in parts:
+        total = total * 60.0 + float(int(p))
+    return total
+
+
+def _search_youtube_html(query: str, duration: float) -> Optional[dict]:
+    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+
+    matches = re.findall(
+        r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".{0,1800}?"lengthText":\{[^}]*"simpleText":"([0-9:]+)"',
+        html,
+        flags=re.DOTALL,
+    )
+    if not matches:
+        # Fallback without lengthText (e.g. live or shorts)
+        vid_only = re.findall(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html)
+        if not vid_only:
+            return None
+        return {"video_id": vid_only[0], "title": query}
+
+    best = None
+    best_score = float("inf")
+    seen = set()
+    for idx, (vid, len_txt) in enumerate(matches[:8]):
+        if vid in seen:
+            continue
+        seen.add(vid)
+        edur = _parse_duration_text(len_txt)
+        if duration > 0 and edur > 0:
+            score = abs(edur - duration) + idx * 0.5
+        else:
+            score = float(idx)
+        if score < best_score:
+            best_score = score
+            best = {"video_id": vid, "title": query}
+    return best
+
+
+def _search_youtube_ytdlp(query: str, duration: float) -> Optional[dict]:
     cmd = [
         "yt-dlp",
         "--flat-playlist",
@@ -1068,14 +1222,46 @@ def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional
             continue
         edur = entry.get("duration")
         if duration > 0 and isinstance(edur, (int, float)) and edur > 0:
-            diff = abs(float(edur) - duration)
-            score = diff + idx * 0.5
+            score = abs(float(edur) - duration) + idx * 0.5
         else:
             score = float(idx)
         if score < best_score:
             best_score = score
-            best = {"video_id": vid, "title": entry.get("title") or title}
+            best = {"video_id": vid, "title": entry.get("title") or query}
     return best
+
+
+def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional[dict]:
+    clean_title = re.sub(r"[^\w\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af-]", " ", title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip() or title.strip()
+    clean_chan = re.sub(r"[^\w\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af-]", " ", channel)
+    clean_chan = re.sub(r"\s+", " ", clean_chan).strip()
+
+    queries = []
+    if clean_chan:
+        queries.append(f"{clean_title} {clean_chan}".strip())
+    queries.append(clean_title)
+    if len(clean_title) > 36:
+        queries.append(clean_title[:36].strip())
+
+    for q in queries:
+        if not q:
+            continue
+        try:
+            hit = _search_youtube_html(q, duration)
+            if hit:
+                return hit
+        except Exception as exc:
+            logger.debug("HTML search failed for %r: %s", q, exc)
+
+    for q in queries[:2]:
+        try:
+            hit = _search_youtube_ytdlp(q, duration)
+            if hit:
+                return hit
+        except Exception as exc:
+            logger.debug("yt-dlp search failed for %r: %s", q, exc)
+    return None
 
 
 @app.get("/api/resolve")
@@ -1112,13 +1298,15 @@ async def prepare_video(
 ):
     check_auth(token, x_dub_token)
     voice = req.voice if req.voice in VALID_VOICE_IDS else "en-US-AndrewNeural"
+    target_lang = _normalize_target_lang(req.target_lang)
+    session_key = req.video_id if target_lang == "en" else f"{req.video_id}:{target_lang}"
 
-    session = SESSIONS.get(req.video_id)
+    session = SESSIONS.get(session_key)
     if session is None or (req.lang and req.lang.lower() != session.language_code.lower()):
         if session and session.worker_task:
             session.worker_task.cancel()
-        session = await asyncio.to_thread(load_youtube_cues, req.video_id, req.lang)
-        SESSIONS[req.video_id] = session
+        session = await asyncio.to_thread(load_youtube_cues, req.video_id, req.lang, target_lang)
+        SESSIONS[session_key] = session
 
     session.target_voice = voice
 
@@ -1153,6 +1341,7 @@ async def prepare_video(
         "available_languages": session.available_languages,
         "total_cues": len(session.cues),
         "voice": voice,
+        "target_lang": target_lang,
     }
 
 
@@ -1161,16 +1350,20 @@ async def get_cues(
     video_id: str,
     from_seconds: float = 0.0,
     voice: str = "en-US-AndrewNeural",
+    target_lang: str = "en",
     token: Optional[str] = Query(default=None),
     x_dub_token: Optional[str] = Header(default=None),
 ):
     check_auth(token, x_dub_token)
-    session = SESSIONS.get(video_id)
+    norm_target = _normalize_target_lang(target_lang)
+    session_key = video_id if norm_target == "en" else f"{video_id}:{norm_target}"
+    session = SESSIONS.get(session_key)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not prepared")
 
     voice = voice if voice in VALID_VOICE_IDS else session.target_voice
     session.target_voice = voice
+    voice_key = _voice_cache_key(voice, session.target_lang)
 
     if session.is_audio_fallback:
         if not _is_time_transcribed(session, from_seconds):
@@ -1191,24 +1384,32 @@ async def get_cues(
     session.focus_index = focus_idx
 
     preview_slice = session.cues[focus_idx:min(focus_idx + 5, len(session.cues))]
-    if any(voice not in c.rendered_voices for c in preview_slice):
+    if any(voice_key not in c.rendered_voices for c in preview_slice):
         await process_cue_range(session, focus_idx, INITIAL_BATCH_SIZE, voice, fast_only=True)
 
     end_idx = compute_window_end_index(session.cues, focus_idx)
     ready = []
-    for c in session.cues[focus_idx:end_idx]:
-        if voice in c.rendered_voices and c.english_text:
-            mp3_exists = (CACHE_DIR / video_id / voice / f"{c.index}.mp3").exists()
-            ready.append(
-                {
-                    "index": c.index,
-                    "start": c.start,
-                    "duration": c.duration,
-                    "text_src": c.source_text,
-                    "text_en": c.english_text,
-                    "audio_url": f"/api/audio/{video_id}/{voice}/{c.index}.mp3" if mp3_exists else "",
-                }
-            )
+    for offset, c in enumerate(session.cues[focus_idx:end_idx]):
+        if not c.english_text:
+            continue
+        tts_done = voice_key in c.rendered_voices
+        if not tts_done and offset >= 3:
+            # Wait for rolling_worker to finish TTS for future cues so we don't return empty audio_url prematurely
+            continue
+        mp3_exists = (
+            tts_done
+            and (CACHE_DIR / video_id / voice_key / f"{c.index}.mp3").exists()
+        )
+        ready.append(
+            {
+                "index": c.index,
+                "start": c.start,
+                "duration": c.duration,
+                "text_src": c.source_text,
+                "text_en": c.english_text,
+                "audio_url": f"/api/audio/{video_id}/{voice_key}/{c.index}.mp3" if mp3_exists else "",
+            }
+        )
     return {"cues": ready, "total_cues": len(session.cues)}
 
 

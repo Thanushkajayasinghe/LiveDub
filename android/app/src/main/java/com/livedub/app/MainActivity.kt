@@ -342,6 +342,23 @@ class MainActivity : AppCompatActivity() {
         binding.btnSettings.setOnClickListener { showSettingsPage() }
         binding.btnLang.setOnClickListener { showLanguagePickerDialog() }
 
+        binding.tvBrandTitle.post {
+            val w = binding.tvBrandTitle.paint.measureText(binding.tvBrandTitle.text.toString())
+            if (w > 0f) {
+                binding.tvBrandTitle.paint.shader = android.graphics.LinearGradient(
+                    0f, 0f, w, 0f,
+                    intArrayOf(0xFF38BDF8.toInt(), 0xFFA855F7.toInt(), 0xFFEC4899.toInt()),
+                    null,
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                binding.tvBrandTitle.invalidate()
+            }
+        }
+        setActiveNavTab(binding.btnHome)
+        updateDubButton()
+        updateDubVoiceChip()
+        updateCcChip()
+
         binding.btnAddToWish.setOnClickListener {
             val vid = currentVideoId
             if (vid != null) {
@@ -352,7 +369,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnWishlistBack.setOnClickListener { binding.wishlistPage.visibility = View.GONE }
+        binding.btnWishlistBack.setOnClickListener {
+            binding.wishlistPage.visibility = View.GONE
+            setActiveNavTab(binding.btnHome)
+        updateDubButton()
+        updateDubVoiceChip()
+        updateCcChip()
+        }
         binding.btnWishlistPaste.setOnClickListener {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
@@ -377,7 +400,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnHistoryBack.setOnClickListener { binding.historyPage.visibility = View.GONE }
+        binding.btnHistoryBack.setOnClickListener {
+            binding.historyPage.visibility = View.GONE
+            setActiveNavTab(binding.btnHome)
+        updateDubButton()
+        updateDubVoiceChip()
+        updateCcChip()
+        }
         binding.btnHistoryClear.setOnClickListener {
             for (item in historyManager.getHistory()) {
                 historyManager.deleteVideo(item.videoId)
@@ -387,7 +416,24 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnSettingsBack.setOnClickListener { binding.settingsPage.visibility = View.GONE }
+        binding.btnSettingsBack.setOnClickListener {
+            binding.settingsPage.visibility = View.GONE
+            setActiveNavTab(binding.btnHome)
+        updateDubButton()
+        updateDubVoiceChip()
+        updateCcChip()
+        }
+        updateTargetLangButtons()
+        binding.btnTargetEn.setOnClickListener {
+            historyManager.saveTargetLang("en")
+            updateTargetLangButtons()
+            Toast.makeText(this, "Dubbing language: English", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnTargetSi.setOnClickListener {
+            historyManager.saveTargetLang("si")
+            updateTargetLangButtons()
+            Toast.makeText(this, "Dubbing language: Sinhala (Spoken)", Toast.LENGTH_SHORT).show()
+        }
         binding.btnSaveSettings.setOnClickListener {
             historyManager.saveServerUrl(binding.etSettingsServerUrl.text.toString())
             historyManager.saveAuthToken(binding.etSettingsToken.text.toString())
@@ -542,6 +588,10 @@ class MainActivity : AppCompatActivity() {
         binding.historyPage.visibility = View.GONE
         binding.wishlistPage.visibility = View.GONE
         binding.settingsPage.visibility = View.GONE
+        setActiveNavTab(binding.btnHome)
+        updateDubButton()
+        updateDubVoiceChip()
+        updateCcChip()
         renderRecentHomeCards()
         showEmptyState(true)
     }
@@ -549,6 +599,7 @@ class MainActivity : AppCompatActivity() {
     private fun showHistoryPage() {
         binding.wishlistPage.visibility = View.GONE
         binding.settingsPage.visibility = View.GONE
+        setActiveNavTab(binding.btnHistory)
         renderHistoryPageList()
         binding.historyPage.visibility = View.VISIBLE
         binding.historyPage.bringToFront()
@@ -557,6 +608,7 @@ class MainActivity : AppCompatActivity() {
     private fun showWishlistPage() {
         binding.historyPage.visibility = View.GONE
         binding.settingsPage.visibility = View.GONE
+        setActiveNavTab(binding.btnWishlist)
         renderWishlistPageList()
         binding.wishlistPage.visibility = View.VISIBLE
         binding.wishlistPage.bringToFront()
@@ -565,6 +617,7 @@ class MainActivity : AppCompatActivity() {
     private fun showSettingsPage() {
         binding.historyPage.visibility = View.GONE
         binding.wishlistPage.visibility = View.GONE
+        setActiveNavTab(binding.btnSettings)
         binding.etSettingsServerUrl.setText(
             historyManager.getServerUrl(getString(R.string.default_server_url))
         )
@@ -692,8 +745,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val thumbFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams((104 * dp).toInt(), (60 * dp).toInt())
-            setBackgroundColor(getColor(R.color.bg_dark))
+            layoutParams = LinearLayout.LayoutParams((88 * dp).toInt(), (56 * dp).toInt())
+            val gradRes = if (kotlin.math.abs(videoId.hashCode()) % 2 == 0) R.drawable.bg_thumb_grad_1 else R.drawable.bg_thumb_grad_2
+            setBackgroundResource(gradRes)
+            clipToOutline = true
         }
         val ivThumb = ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -703,13 +758,13 @@ class MainActivity : AppCompatActivity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
         val ivPlayBadge = ImageView(this).apply {
-            layoutParams = FrameLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply {
+            layoutParams = FrameLayout.LayoutParams((28 * dp).toInt(), (28 * dp).toInt()).apply {
                 gravity = Gravity.CENTER
             }
             setImageResource(android.R.drawable.ic_media_play)
             setColorFilter(getColor(R.color.text_primary))
             setBackgroundResource(R.drawable.bg_glass_caption)
-            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+            setPadding((5 * dp).toInt(), (5 * dp).toInt(), (5 * dp).toInt(), (5 * dp).toInt())
         }
         thumbFrame.addView(ivThumb)
         thumbFrame.addView(ivPlayBadge)
@@ -718,13 +773,14 @@ class MainActivity : AppCompatActivity() {
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = (10 * dp).toInt()
+                marginStart = (12 * dp).toInt()
             }
         }
         val tvTitle = TextView(this).apply {
             text = title
             setTextColor(getColor(R.color.text_primary))
             textSize = 13f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 2
         }
         val tvTime = TextView(this).apply {
@@ -733,8 +789,25 @@ class MainActivity : AppCompatActivity() {
             textSize = 11f
             setPadding(0, (4 * dp).toInt(), 0, 0)
         }
+        val progressTrack = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (3 * dp).toInt()
+            ).apply {
+                topMargin = (6 * dp).toInt()
+            }
+            setBackgroundColor(0x26FFFFFF)
+        }
+        val progressFill = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams((96 * dp).toInt(), FrameLayout.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(getColor(R.color.accent_cyan))
+        }
+        progressTrack.addView(progressFill)
         textCol.addView(tvTitle)
         textCol.addView(tvTime)
+        if (subtitle.contains("Resume")) {
+            textCol.addView(progressTrack)
+        }
 
         card.addView(thumbFrame)
         card.addView(textCol)
@@ -904,6 +977,7 @@ class MainActivity : AppCompatActivity() {
             val serverUrl = historyManager.getServerUrl(getString(R.string.default_server_url))
             val token = historyManager.getAuthToken()
             val voice = historyManager.getSelectedVoice()
+            val targetLang = historyManager.getTargetLang()
 
             dubEngine.start(
                 videoId = videoId,
@@ -911,12 +985,25 @@ class MainActivity : AppCompatActivity() {
                 serverUrl = serverUrl,
                 authToken = token,
                 voice = voice,
-                lang = selectedLangCode
+                lang = selectedLangCode,
+                targetLang = targetLang
             )
             updateDubButton()
             handler.removeCallbacks(syncTicker)
             handler.post(syncTicker)
         }
+    }
+
+    private fun updateTargetLangButtons() {
+        val isSi = historyManager.getTargetLang() == "si"
+        val blue = ContextCompat.getColorStateList(this, R.color.accent_blue)
+        val dim = android.content.res.ColorStateList.valueOf(0x26FFFFFF)
+        val primary = ContextCompat.getColor(this, R.color.text_primary)
+        val secondary = ContextCompat.getColor(this, R.color.text_secondary)
+        binding.btnTargetEn.backgroundTintList = if (!isSi) blue else dim
+        binding.btnTargetEn.setTextColor(if (!isSi) primary else secondary)
+        binding.btnTargetSi.backgroundTintList = if (isSi) blue else dim
+        binding.btnTargetSi.setTextColor(if (isSi) primary else secondary)
     }
 
     private fun stopDubbing() {
@@ -929,15 +1016,27 @@ class MainActivity : AppCompatActivity() {
         updateDubButton()
     }
 
+    private fun setActiveNavTab(active: View) {
+        val tabs = listOf(binding.btnHome, binding.btnHistory, binding.btnWishlist, binding.btnSettings)
+        for (tab in tabs) {
+            if (tab == active) {
+                tab.setBackgroundResource(R.drawable.bg_nav_tab_active)
+                tab.setTextColor(getColor(R.color.text_primary))
+            } else {
+                tab.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                tab.setTextColor(getColor(R.color.text_secondary))
+            }
+        }
+    }
+
     private fun updateDubButton() {
+        binding.btnToggleDub.backgroundTintList = null
         if (dubEngine.isActiveDubbing) {
             binding.btnToggleDub.text = "Stop Dubbing"
-            binding.btnToggleDub.backgroundTintList =
-                ColorStateList.valueOf(getColor(R.color.accent_red))
+            binding.btnToggleDub.setBackgroundResource(R.drawable.bg_grad_stop)
         } else {
             binding.btnToggleDub.text = "Start Dubbing"
-            binding.btnToggleDub.backgroundTintList =
-                ColorStateList.valueOf(getColor(R.color.accent_blue))
+            binding.btnToggleDub.setBackgroundResource(R.drawable.bg_grad_start)
         }
     }
 
@@ -950,20 +1049,28 @@ class MainActivity : AppCompatActivity() {
     private fun updateDubVoiceChip() {
         if (dubVoiceEnabled) {
             binding.btnToggleDubVoice.text = "Dub: ON"
-            binding.btnToggleDubVoice.setTextColor(getColor(R.color.accent_green))
+            binding.btnToggleDubVoice.setTextColor(getColor(R.color.text_primary))
+            binding.btnToggleDubVoice.backgroundTintList =
+                ColorStateList.valueOf(getColor(R.color.accent_green))
         } else {
             binding.btnToggleDubVoice.text = "Dub: OFF"
             binding.btnToggleDubVoice.setTextColor(getColor(R.color.text_secondary))
+            binding.btnToggleDubVoice.backgroundTintList =
+                ColorStateList.valueOf(0x26FFFFFF)
         }
     }
 
     private fun updateCcChip() {
         if (captionsEnabled) {
             binding.btnToggleCc.text = "CC: ON"
-            binding.btnToggleCc.setTextColor(getColor(R.color.accent_green))
+            binding.btnToggleCc.setTextColor(getColor(R.color.text_primary))
+            binding.btnToggleCc.backgroundTintList =
+                ColorStateList.valueOf(getColor(R.color.accent_cyan))
         } else {
             binding.btnToggleCc.text = "CC: OFF"
             binding.btnToggleCc.setTextColor(getColor(R.color.text_secondary))
+            binding.btnToggleCc.backgroundTintList =
+                ColorStateList.valueOf(0x26FFFFFF)
         }
     }
 

@@ -85,6 +85,7 @@ class DubSyncEngine(
     private var currentToken: String = ""
     private var currentVoice: String = "en-US-AndrewNeural"
     private var currentLang: String? = null
+    private var currentTargetLang: String = "en"
 
     private var lastTickTimeSec: Double = -1.0
     private var lastFetchFromSec: Double = -100.0
@@ -96,7 +97,8 @@ class DubSyncEngine(
         serverUrl: String,
         authToken: String,
         voice: String,
-        lang: String? = null
+        lang: String? = null,
+        targetLang: String = "en"
     ) {
         stop()
         val gen = sessionGeneration.incrementAndGet()
@@ -106,6 +108,7 @@ class DubSyncEngine(
         currentToken = authToken
         currentVoice = voice
         currentLang = lang
+        currentTargetLang = if (targetLang.startsWith("si")) "si" else "en"
         lastTickTimeSec = startSeconds
         lastFetchFromSec = -100.0
         lastCleanupSec = startSeconds
@@ -322,6 +325,7 @@ class DubSyncEngine(
             put("video_id", videoId)
             put("start_seconds", startSeconds)
             put("voice", voice)
+            put("target_lang", currentTargetLang)
             if (!lang.isNullOrBlank()) put("lang", lang)
         }
         val reqBuilder = Request.Builder()
@@ -350,7 +354,7 @@ class DubSyncEngine(
     private suspend fun fetchAndPreloadCues(fromSeconds: Double, gen: Int, isSeek: Boolean = false) {
         if (gen != sessionGeneration.get()) return
         lastFetchFromSec = fromSeconds
-        val url = "$currentServerUrl/api/cues?video_id=$currentVideoId&from_seconds=$fromSeconds&voice=$currentVoice"
+        val url = "$currentServerUrl/api/cues?video_id=$currentVideoId&from_seconds=$fromSeconds&voice=$currentVoice&target_lang=$currentTargetLang"
         val reqBuilder = Request.Builder().url(url)
         if (currentToken.isNotEmpty()) {
             reqBuilder.addHeader("X-Dub-Token", currentToken)
@@ -473,7 +477,8 @@ class DubSyncEngine(
     }
 
     private fun getLocalMp3File(videoId: String, voice: String, index: Int): File {
-        return File(context.cacheDir, "dub_audio/$videoId/$voice/$index.mp3")
+        val langTag = if (currentLang.isNullOrBlank()) currentTargetLang else "${currentTargetLang}_${currentLang}"
+        return File(context.cacheDir, "dub_audio/$videoId/${voice}_$langTag/$index.mp3")
     }
 
     fun fetchVoices(serverUrl: String, authToken: String, callback: (List<VoiceOption>) -> Unit) {
@@ -524,7 +529,9 @@ class DubSyncEngine(
             VoiceOption("en-US-AvaNeural", "Ava (US Female)", "Female"),
             VoiceOption("en-US-EmmaNeural", "Emma (US Female)", "Female"),
             VoiceOption("en-US-JennyNeural", "Jenny (US Female)", "Female"),
-            VoiceOption("en-GB-SoniaNeural", "Sonia (UK Female)", "Female")
+            VoiceOption("en-GB-SoniaNeural", "Sonia (UK Female)", "Female"),
+            VoiceOption("si-LK-SameeraNeural", "Sameera (Sinhala Male)", "Male"),
+            VoiceOption("si-LK-ThiliniNeural", "Thilini (Sinhala Female)", "Female")
         )
     }
 }

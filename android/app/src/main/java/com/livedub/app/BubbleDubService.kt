@@ -6,10 +6,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.service.notification.NotificationListenerService
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioAttributes
@@ -49,6 +51,9 @@ class BubbleDubService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
+    private var drawerOverlayView: View? = null
+    private var drawerParams: WindowManager.LayoutParams? = null
+    private var bubbleDrawerView: View? = null
     private var bubbleBarView: LinearLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var captionOverlayView: View? = null
@@ -58,6 +63,23 @@ class BubbleDubService : Service() {
     private var btnBubbleStart: TextView? = null
     private var btnBubbleCc: TextView? = null
     private var btnBubbleDub: TextView? = null
+    private var btnBubbleMore: TextView? = null
+    private var layoutBubbleTrackSection: View? = null
+    private var btnBubbleTrack: TextView? = null
+    private var bubbleTrackDropdown: View? = null
+    private var bubbleTrackDropdownList: LinearLayout? = null
+    private var btnBubbleTargetEn: TextView? = null
+    private var btnBubbleTargetSi: TextView? = null
+    private var btnBubbleVoice: TextView? = null
+    private var bubbleVoiceDropdown: View? = null
+    private var bubbleVoiceDropdownList: LinearLayout? = null
+    private var btnBubbleSizeS: TextView? = null
+    private var btnBubbleSizeM: TextView? = null
+    private var btnBubbleSizeL: TextView? = null
+    private var btnBubbleSizeXl: TextView? = null
+    private var drawerExpanded: Boolean = false
+    private var availableTracks: List<SubtitleLanguage> = emptyList()
+    private var selectedTrackCode: String? = null
 
     private var audioManager: AudioManager? = null
     private var duckFocusRequest: AudioFocusRequest? = null
@@ -144,8 +166,23 @@ class BubbleDubService : Service() {
     }
 
     private fun ensureControllerAttached() {
+        if (!DubNotificationListener.isNotificationAccessEnabled(this)) {
+            if (currentVideoId.isBlank()) {
+                tvBubbleStatus?.post { tvBubbleStatus?.text = "No Access" }
+            }
+            return
+        }
         val fresh = DubNotificationListener.getYouTubeController(this)
         if (fresh == null) {
+            try {
+                NotificationListenerService.requestRebind(
+                    ComponentName(this, DubNotificationListener::class.java)
+                )
+            } catch (_: Exception) {
+            }
+            if (currentVideoId.isBlank()) {
+                tvBubbleStatus?.post { tvBubbleStatus?.text = "Play YT" }
+            }
             if (isRunning && dubRequested) {
                 handler.removeCallbacks(discoverControllerRunnable)
                 handler.postDelayed(discoverControllerRunnable, 2000L)
@@ -161,6 +198,10 @@ class BubbleDubService : Service() {
         lastMetadata = fresh.metadata
         maybeResolveAndStart()
         scheduleNextTick()
+        if (isRunning && dubRequested) {
+            handler.removeCallbacks(discoverControllerRunnable)
+            handler.postDelayed(discoverControllerRunnable, 2000L)
+        }
     }
 
     private fun detachController() {
@@ -192,9 +233,15 @@ class BubbleDubService : Service() {
 
     private fun maybeResolveAndStart() {
         if (!isRunning || !dubRequested) return
-        val meta = lastMetadata ?: return
+        val meta = lastMetadata ?: run {
+            if (currentVideoId.isBlank()) tvBubbleStatus?.post { tvBubbleStatus?.text = "Play YT" }
+            return
+        }
         val metaTitle = extractTitle(meta)
-        if (metaTitle.isBlank()) return
+        if (metaTitle.isBlank()) {
+            if (currentVideoId.isBlank()) tvBubbleStatus?.post { tvBubbleStatus?.text = "No Title" }
+            return
+        }
         val mediaId = meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.trim().orEmpty()
         val metaChannel = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim().orEmpty()
             .ifBlank { meta.getString(MediaMetadata.METADATA_KEY_AUTHOR)?.trim().orEmpty() }
@@ -218,7 +265,7 @@ class BubbleDubService : Service() {
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .build()
     }
 
@@ -232,12 +279,15 @@ class BubbleDubService : Service() {
         val serverUrl = historyManager.getServerUrl(getString(R.string.default_server_url))
         val token = historyManager.getAuthToken()
         val voice = historyManager.getSelectedVoice()
+        val targetLang = historyManager.getTargetLang()
         dubEngine.start(
             videoId = videoId,
             startSeconds = startSec,
             serverUrl = serverUrl,
             authToken = token,
-            voice = voice
+            voice = voice,
+            lang = selectedTrackCode,
+            targetLang = targetLang
         )
     }
 
@@ -263,6 +313,7 @@ class BubbleDubService : Service() {
                 if (token.isNotBlank()) {
                     reqBuilder.addHeader("X-Dub-Token", token)
                 }
+                var failStatus = "Not found"
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful && body.isNotBlank()) {
@@ -278,8 +329,19 @@ class BubbleDubService : Service() {
                             }
                             return@use
                         }
+                    } else {
+                        failStatus = "Err ${resp.code}"
                     }
                 }
+                handler.post {
+                    if (resolvingMediaKey == mediaKey) {
+                        resolvingMediaKey = ""
+                    }
+                    if (currentVideoId.isBlank()) {
+                        tvBubbleStatus?.text = failStatus
+                    }
+                }
+                return@Thread
             } catch (_: Exception) {
             }
             handler.post {
@@ -287,7 +349,7 @@ class BubbleDubService : Service() {
                     resolvingMediaKey = ""
                 }
                 if (currentVideoId.isBlank()) {
-                    tvBubbleStatus?.text = "Waiting..."
+                    tvBubbleStatus?.text = "No Server"
                 }
             }
         }.start()
@@ -325,7 +387,18 @@ class BubbleDubService : Service() {
                 }
                 tvBubbleStatus?.post { tvBubbleStatus?.text = shortMsg }
             },
-            onLanguagesLoaded = { _, _ -> }
+            onLanguagesLoaded = { activeName, langs ->
+                val usable = langs.filter { it.code != "audio" }
+                availableTracks = usable
+                handler.post {
+                    if (usable.isNotEmpty()) {
+                        layoutBubbleTrackSection?.visibility = View.VISIBLE
+                        btnBubbleTrack?.text = "$activeName ▾"
+                    } else {
+                        layoutBubbleTrackSection?.visibility = View.GONE
+                    }
+                }
+            }
         ).apply {
             syncOffsetSec = historyManager.getSyncOffsetSec()
         }
@@ -406,10 +479,28 @@ class BubbleDubService : Service() {
         windowManager = wm
 
         val view = LayoutInflater.from(this).inflate(R.layout.bubble_overlay, null)
+        val dOverlay = LayoutInflater.from(this).inflate(R.layout.bubble_drawer_overlay, null)
+        drawerOverlayView = dOverlay
+        bubbleDrawerView = dOverlay.findViewById(R.id.bubbleDrawer)
+        layoutBubbleTrackSection = dOverlay.findViewById(R.id.layoutBubbleTrackSection)
+        btnBubbleTrack = dOverlay.findViewById(R.id.btnBubbleTrack)
+        bubbleTrackDropdown = dOverlay.findViewById(R.id.bubbleTrackDropdown)
+        bubbleTrackDropdownList = dOverlay.findViewById(R.id.bubbleTrackDropdownList)
+        btnBubbleTargetEn = dOverlay.findViewById(R.id.btnBubbleTargetEn)
+        btnBubbleTargetSi = dOverlay.findViewById(R.id.btnBubbleTargetSi)
+        btnBubbleVoice = dOverlay.findViewById(R.id.btnBubbleVoice)
+        bubbleVoiceDropdown = dOverlay.findViewById(R.id.bubbleVoiceDropdown)
+        bubbleVoiceDropdownList = dOverlay.findViewById(R.id.bubbleVoiceDropdownList)
+        btnBubbleSizeS = dOverlay.findViewById(R.id.btnBubbleSizeS)
+        btnBubbleSizeM = dOverlay.findViewById(R.id.btnBubbleSizeM)
+        btnBubbleSizeL = dOverlay.findViewById(R.id.btnBubbleSizeL)
+        btnBubbleSizeXl = dOverlay.findViewById(R.id.btnBubbleSizeXl)
+
         tvBubbleStatus = view.findViewById(R.id.tvBubbleStatus)
         btnBubbleStart = view.findViewById(R.id.btnBubbleStart)
         btnBubbleCc = view.findViewById(R.id.btnBubbleCc)
         btnBubbleDub = view.findViewById(R.id.btnBubbleDub)
+        btnBubbleMore = view.findViewById(R.id.btnBubbleMore)
 
         val btnMinus = view.findViewById<TextView>(R.id.btnBubbleMinus)
         val btnPlus = view.findViewById<TextView>(R.id.btnBubblePlus)
@@ -445,28 +536,111 @@ class BubbleDubService : Service() {
         btnPlus.setOnClickListener { nudgeSync(0.5f) }
         btnBubbleCc?.setOnClickListener {
             captionsEnabled = !captionsEnabled
-            btnBubbleCc?.setTextColor(
-                if (captionsEnabled) Color.parseColor("#10B981") else Color.parseColor("#64748B")
-            )
+            updateCcButtonUi()
             updateBubbleCaption(if (captionsEnabled) lastCaptionText else "")
         }
         btnBubbleDub?.setOnClickListener {
             dubVoiceEnabled = !dubVoiceEnabled
             audioMixer.updateDubVoiceEnabled(dubVoiceEnabled)
-            btnBubbleDub?.setTextColor(
-                if (dubVoiceEnabled) Color.parseColor("#10B981") else Color.parseColor("#94A3B8")
-            )
+            updateDubButtonUi()
         }
+        btnBubbleMore?.setOnClickListener {
+            drawerExpanded = !drawerExpanded
+            drawerOverlayView?.visibility = if (drawerExpanded) View.VISIBLE else View.GONE
+            updateMoreButtonUi()
+            if (drawerExpanded) {
+                dOverlay.post { positionDrawerSmartly() }
+            }
+        }
+        btnBubbleTrack?.setOnClickListener {
+            if (availableTracks.isEmpty()) return@setOnClickListener
+            val show = bubbleTrackDropdown?.visibility != View.VISIBLE
+            bubbleVoiceDropdown?.visibility = View.GONE
+            if (show) populateTrackDropdown()
+            bubbleTrackDropdown?.visibility = if (show) View.VISIBLE else View.GONE
+            dOverlay.post { positionDrawerSmartly() }
+        }
+        btnBubbleTargetEn?.setOnClickListener {
+            historyManager.saveTargetLang("en")
+            val curV = historyManager.getSelectedVoice()
+            if (curV.startsWith("si-")) {
+                historyManager.saveSelectedVoice(
+                    if (curV.contains("Thilini")) "en-US-AvaNeural" else "en-US-AndrewNeural"
+                )
+            }
+            bubbleVoiceDropdown?.visibility = View.GONE
+            updateDrawerUi()
+            restartActiveDubbingAtCurrentPos()
+        }
+        btnBubbleTargetSi?.setOnClickListener {
+            historyManager.saveTargetLang("si")
+            val curV = historyManager.getSelectedVoice()
+            if (curV != "auto" && !curV.startsWith("si-")) {
+                val isFemale = curV.contains("Ava") || curV.contains("Emma") ||
+                    curV.contains("Jenny") || curV.contains("Sonia")
+                historyManager.saveSelectedVoice(
+                    if (isFemale) "si-LK-ThiliniNeural" else "si-LK-SameeraNeural"
+                )
+            }
+            bubbleVoiceDropdown?.visibility = View.GONE
+            updateDrawerUi()
+            restartActiveDubbingAtCurrentPos()
+        }
+        btnBubbleVoice?.setOnClickListener {
+            val show = bubbleVoiceDropdown?.visibility != View.VISIBLE
+            bubbleTrackDropdown?.visibility = View.GONE
+            if (show) populateVoiceDropdown()
+            bubbleVoiceDropdown?.visibility = if (show) View.VISIBLE else View.GONE
+            dOverlay.post { positionDrawerSmartly() }
+        }
+        btnBubbleSizeS?.setOnClickListener { setBubbleFontSize(13f) }
+        btnBubbleSizeM?.setOnClickListener { setBubbleFontSize(15f) }
+        btnBubbleSizeL?.setOnClickListener { setBubbleFontSize(18f) }
+        btnBubbleSizeXl?.setOnClickListener { setBubbleFontSize(21f) }
         btnStop.setOnClickListener { stopBubble() }
+
+        val r = 12f * resources.displayMetrics.density
+        val rPill = 15f * resources.displayMetrics.density
+        dOverlay.findViewById<View>(R.id.layoutLangSegment)?.background = makePillBg(0x1EFFFFFF, 0x33FFFFFF, rPill)
+        btnMinus.background = null
+        btnPlus.background = null
+        btnStop.background = null
+        btnBubbleTrack?.background = makePillBg(0x26FFFFFF, 0x38FFFFFF, rPill)
+        btnBubbleVoice?.background = makePillBg(0x26FFFFFF, 0x38FFFFFF, rPill)
+        bubbleTrackDropdown?.background = makePillBg(0xE6151126.toInt(), 0x448B5CF6, r)
+        bubbleVoiceDropdown?.background = makePillBg(0xE6151126.toInt(), 0x448B5CF6, r)
+        updateStartButtonUi()
+        updateCcButtonUi()
+        updateDubButtonUi()
+        updateMoreButtonUi()
+        updateDrawerUi()
+
+        tvBubbleStatus?.post {
+            val tv = tvBubbleStatus ?: return@post
+            val w = tv.paint.measureText(tv.text.toString()).coerceAtLeast(36f)
+            tv.paint.shader = android.graphics.LinearGradient(
+                0f, 0f, w, 0f,
+                intArrayOf(0xFF38BDF8.toInt(), 0xFFA855F7.toInt(), 0xFFEC4899.toInt()),
+                null,
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            tv.invalidate()
+        }
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         bubbleParams = params
         applyBubbleOrientation(params, bubbleBar)
@@ -495,10 +669,11 @@ class BubbleDubService : Service() {
                         isDragging = true
                     }
                     if (isDragging) {
-                        val dm = resources.displayMetrics
-                        params.x = (initialX + dx.toInt()).coerceIn(0, (dm.widthPixels - view.width).coerceAtLeast(0))
-                        params.y = (initialY + dy.toInt()).coerceIn(0, (dm.heightPixels - view.height).coerceAtLeast(0))
+                        val (realW, realH) = getRealScreenSize()
+                        params.x = (initialX + dx.toInt()).coerceIn(0, (realW - view.width).coerceAtLeast(0))
+                        params.y = (initialY + dy.toInt()).coerceIn(0, (realH - view.height).coerceAtLeast(0))
                         wm.updateViewLayout(view, params)
+                        if (drawerExpanded) positionDrawerSmartly()
                     }
                     true
                 }
@@ -520,8 +695,28 @@ class BubbleDubService : Service() {
         wm.addView(view, params)
         overlayView = view
 
+        val dParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        dOverlay.visibility = View.GONE
+        wm.addView(dOverlay, dParams)
+        drawerParams = dParams
+
         val capView = LayoutInflater.from(this).inflate(R.layout.bubble_caption_overlay, null)
         val capText = capView.findViewById<TextView>(R.id.tvBubbleCaption)
+        capText.textSize = historyManager.getSubtitleSizeSp()
         tvBubbleCaption = capText
 
         val cParams = WindowManager.LayoutParams(
@@ -570,11 +765,36 @@ class BubbleDubService : Service() {
         val statusResId = resources.getIdentifier("status_bar_height", "dimen", "android")
         val statusBarH = if (statusResId > 0) resources.getDimensionPixelSize(statusResId) else (24 * density).toInt()
         return if (dm.heightPixels > dm.widthPixels) {
-            // Portrait: bottom edge of the 16:9 YouTube player at the top of the screen
-            statusBarH + (dm.widthPixels * 9 / 16) - (44 * density).toInt()
+            // Portrait: inside the bottom edge of the 16:9 YouTube player
+            statusBarH + (dm.widthPixels * 9 / 16) - (60 * density).toInt()
         } else {
             // Landscape: bottom area of the fullscreen video
             (dm.heightPixels - (84 * density).toInt()).coerceAtLeast(0)
+        }
+    }
+
+    private fun makePillBg(fillColor: Int, strokeColor: Int, radiusPx: Float): android.graphics.drawable.GradientDrawable {
+        return android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            setStroke((1 * resources.displayMetrics.density).toInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private fun makeGradPillBg(
+        startColor: Int,
+        endColor: Int,
+        strokeColor: Int,
+        radiusPx: Float
+    ): android.graphics.drawable.GradientDrawable {
+        return android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(startColor, endColor)
+        ).apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setStroke((1 * resources.displayMetrics.density).toInt().coerceAtLeast(1), strokeColor)
         }
     }
 
@@ -582,34 +802,318 @@ class BubbleDubService : Service() {
         btnBubbleStart?.post {
             if (dubRequested) {
                 btnBubbleStart?.text = "Pause"
-                btnBubbleStart?.setTextColor(Color.parseColor("#F59E0B"))
+                btnBubbleStart?.setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.ic_bubble_pause, 0, 0)
+                btnBubbleStart?.setTextColor(Color.parseColor("#F8FAFC"))
             } else {
                 btnBubbleStart?.text = "Start"
+                btnBubbleStart?.setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.ic_bubble_play, 0, 0)
                 btnBubbleStart?.setTextColor(Color.parseColor("#10B981"))
             }
+            btnBubbleStart?.background = null
+        }
+    }
+
+    private fun updateCcButtonUi() {
+        val r = 12f * resources.displayMetrics.density
+        btnBubbleCc?.post {
+            if (captionsEnabled) {
+                btnBubbleCc?.setTextColor(Color.parseColor("#FFFFFF"))
+                btnBubbleCc?.background = makeGradPillBg(0x6606B6D4, 0x66EC4899, 0xCC38BDF8.toInt(), r)
+            } else {
+                btnBubbleCc?.setTextColor(Color.parseColor("#94A3B8"))
+                btnBubbleCc?.background = makePillBg(0x1AFFFFFF, 0x26FFFFFF, r)
+            }
+        }
+    }
+
+    private fun updateDubButtonUi() {
+        val r = 12f * resources.displayMetrics.density
+        btnBubbleDub?.post {
+            if (dubVoiceEnabled) {
+                btnBubbleDub?.setTextColor(Color.parseColor("#FFFFFF"))
+                btnBubbleDub?.background = makeGradPillBg(0x6606B6D4, 0x66EC4899, 0xCC38BDF8.toInt(), r)
+            } else {
+                btnBubbleDub?.setTextColor(Color.parseColor("#94A3B8"))
+                btnBubbleDub?.background = makePillBg(0x1AFFFFFF, 0x26FFFFFF, r)
+            }
+        }
+    }
+
+    private fun updateMoreButtonUi() {
+        val r = 12f * resources.displayMetrics.density
+        btnBubbleMore?.post {
+            if (drawerExpanded) {
+                btnBubbleMore?.setTextColor(Color.parseColor("#FFFFFF"))
+                btnBubbleMore?.background = makeGradPillBg(0x558B5CF6, 0x55EC4899, 0xAA8B5CF6.toInt(), r)
+            } else {
+                btnBubbleMore?.setTextColor(Color.parseColor("#CBD5E1"))
+                btnBubbleMore?.background = null
+            }
+        }
+    }
+
+    private fun updateDrawerUi() {
+        val r = 13f * resources.displayMetrics.density
+        val isSi = historyManager.getTargetLang() == "si"
+        btnBubbleTargetEn?.apply {
+            setTextColor(Color.parseColor(if (!isSi) "#FFFFFF" else "#94A3B8"))
+            background = if (!isSi) makeGradPillBg(0xCC06B6D4.toInt(), 0xCCEC4899.toInt(), 0xFF38BDF8.toInt(), r) else null
+        }
+        btnBubbleTargetSi?.apply {
+            setTextColor(Color.parseColor(if (isSi) "#FFFFFF" else "#94A3B8"))
+            background = if (isSi) makeGradPillBg(0xCC06B6D4.toInt(), 0xCCEC4899.toInt(), 0xFFEC4899.toInt(), r) else null
+        }
+        val curVoiceId = historyManager.getSelectedVoice()
+        val voiceName = DubSyncEngine.DEFAULT_VOICES.firstOrNull { it.id == curVoiceId }?.name ?: "Auto"
+        btnBubbleVoice?.text = "$voiceName ▾"
+
+        val sz = historyManager.getSubtitleSizeSp()
+        val sizeButtons = listOf(
+            btnBubbleSizeS to (sz <= 13.5f),
+            btnBubbleSizeM to (sz in 13.6f..16.5f),
+            btnBubbleSizeL to (sz in 16.6f..19.5f),
+            btnBubbleSizeXl to (sz > 19.5f)
+        )
+        for ((btn, active) in sizeButtons) {
+            btn?.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#94A3B8"))
+            btn?.background = if (active) {
+                makeGradPillBg(0x4406B6D4, 0x44EC4899, 0xCC38BDF8.toInt(), r)
+            } else {
+                makePillBg(0x1AFFFFFF, 0x2EFFFFFF, r)
+            }
+        }
+    }
+
+    private fun setBubbleFontSize(sizeSp: Float) {
+        historyManager.saveSubtitleSizeSp(sizeSp)
+        tvBubbleCaption?.post { tvBubbleCaption?.textSize = sizeSp }
+        updateDrawerUi()
+    }
+
+    private fun populateTrackDropdown() {
+        val container = bubbleTrackDropdownList ?: return
+        container.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val r = 8f * dp
+        for ((idx, track) in availableTracks.withIndex()) {
+            val active = track.code == selectedTrackCode
+            val tv = TextView(this).apply {
+                text = if (track.generated) "${track.name} (Auto)" else track.name
+                textSize = 11f
+                setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#CBD5E1"))
+                setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+                if (active) {
+                    background = makeGradPillBg(0x5506B6D4, 0x55EC4899, 0x9938BDF8.toInt(), r)
+                }
+                setOnClickListener {
+                    selectedTrackCode = track.code
+                    btnBubbleTrack?.text = "${track.name} ▾"
+                    bubbleTrackDropdown?.visibility = View.GONE
+                    restartActiveDubbingAtCurrentPos()
+                }
+            }
+            container.addView(tv)
+            if (idx < availableTracks.size - 1) {
+                container.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        (1 * dp).toInt().coerceAtLeast(1)
+                    )
+                    setBackgroundColor(0x1FFFFFFF)
+                })
+            }
+        }
+    }
+
+    private fun populateVoiceDropdown() {
+        val container = bubbleVoiceDropdownList ?: return
+        container.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val r = 8f * dp
+        val curId = historyManager.getSelectedVoice()
+        val isSi = historyManager.getTargetLang() == "si"
+        val voices = if (isSi) {
+            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id.startsWith("si-") }
+        } else {
+            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id.startsWith("en-") }
+        }
+        for ((idx, voice) in voices.withIndex()) {
+            val active = voice.id == curId
+            val tv = TextView(this).apply {
+                text = voice.name
+                textSize = 11f
+                setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#CBD5E1"))
+                setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+                if (active) {
+                    background = makeGradPillBg(0x5506B6D4, 0x55EC4899, 0x9938BDF8.toInt(), r)
+                }
+                setOnClickListener {
+                    historyManager.saveSelectedVoice(voice.id)
+                    bubbleVoiceDropdown?.visibility = View.GONE
+                    updateDrawerUi()
+                    restartActiveDubbingAtCurrentPos()
+                }
+            }
+            container.addView(tv)
+            if (idx < voices.size - 1) {
+                container.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        (1 * dp).toInt().coerceAtLeast(1)
+                    )
+                    setBackgroundColor(0x1FFFFFFF)
+                })
+            }
+        }
+    }
+
+    private fun restartActiveDubbingAtCurrentPos() {
+        if (!dubRequested || currentVideoId.isBlank()) return
+        val liveState = activeController?.playbackState ?: lastPlaybackState
+        lastPlaybackState = liveState
+        val posSec = computePositionSec(liveState)
+        tvBubbleStatus?.post { tvBubbleStatus?.text = "Loading..." }
+        startOrSwitchVideo(currentVideoId, posSec)
+    }
+
+    private fun positionDrawerSmartly() {
+        val dView = drawerOverlayView ?: return
+        val dParams = drawerParams ?: return
+        val bView = overlayView ?: return
+        val bParams = bubbleParams ?: return
+        val (realW, realH) = getRealScreenSize()
+        val dp = resources.displayMetrics.density
+        val gap = (8 * dp).toInt()
+        val margin = (8 * dp).toInt()
+
+        val dW = if (dView.width > 0) dView.width else (256 * dp).toInt()
+        val dH = if (dView.height > 0) dView.height else (180 * dp).toInt()
+        val bW = bView.width
+        val bH = bView.height
+        val isLandscape = realW > realH
+
+        if (isLandscape) {
+            val spaceLeft = bParams.x - gap
+            val spaceRight = realW - (bParams.x + bW) - gap
+            dParams.x = if (spaceLeft >= dW || spaceLeft >= spaceRight) {
+                (bParams.x - gap - dW).coerceAtLeast(margin)
+            } else {
+                (bParams.x + bW + gap).coerceAtMost((realW - dW - margin).coerceAtLeast(margin))
+            }
+            dParams.y = (bParams.y + (bH - dH) / 2).coerceIn(margin, (realH - dH - margin).coerceAtLeast(margin))
+        } else {
+            val spaceAbove = bParams.y - gap
+            val spaceBelow = realH - (bParams.y + bH) - gap
+            dParams.y = if (spaceAbove >= dH || spaceAbove >= spaceBelow) {
+                (bParams.y - gap - dH).coerceAtLeast(margin)
+            } else {
+                (bParams.y + bH + gap).coerceAtMost((realH - dH - margin).coerceAtLeast(margin))
+            }
+            dParams.x = (bParams.x + (bW - dW) / 2).coerceIn(margin, (realW - dW - margin).coerceAtLeast(margin))
+        }
+        try {
+            windowManager?.updateViewLayout(dView, dParams)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clampOverlayToScreen() {
+        val v = overlayView ?: return
+        val p = bubbleParams ?: return
+        val (realW, realH) = getRealScreenSize()
+        p.x = p.x.coerceIn(0, (realW - v.width).coerceAtLeast(0))
+        p.y = p.y.coerceIn(0, (realH - v.height).coerceAtLeast(0))
+        try {
+            windowManager?.updateViewLayout(v, p)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            Pair(b.width(), b.height())
+        } else {
+            val dm = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            Pair(dm.widthPixels, dm.heightPixels)
         }
     }
 
     private fun applyBubbleOrientation(params: WindowManager.LayoutParams, bar: LinearLayout) {
         val dm = resources.displayMetrics
+        val (realW, realH) = getRealScreenSize()
         val density = dm.density
-        val isLandscape = dm.widthPixels > dm.heightPixels
+        val isLandscape = realW > realH
         bar.orientation = if (isLandscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
 
-        val statusLp = tvBubbleStatus?.layoutParams as? LinearLayout.LayoutParams
-        if (statusLp != null) {
-            statusLp.marginEnd = if (isLandscape) 0 else (6 * density).toInt()
-            statusLp.bottomMargin = if (isLandscape) (4 * density).toInt() else 0
-            tvBubbleStatus?.layoutParams = statusLp
+        val targetBarWidth = if (isLandscape) {
+            WindowManager.LayoutParams.WRAP_CONTENT
+        } else {
+            (realW * 0.90f).toInt()
+        }
+        params.width = targetBarWidth
+
+        if (isLandscape) {
+            bar.setPadding((6 * density).toInt(), (10 * density).toInt(), (6 * density).toInt(), (10 * density).toInt())
+        } else {
+            bar.setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
+        }
+
+        val childCount = bar.childCount
+        for (i in 0 until childCount) {
+            val v = bar.getChildAt(i)
+            if (v.tag == "div") {
+                val dlp = v.layoutParams as? LinearLayout.LayoutParams ?: continue
+                if (isLandscape) {
+                    dlp.width = (28 * density).toInt()
+                    dlp.height = (1 * density).toInt().coerceAtLeast(1)
+                    dlp.weight = 0f
+                    dlp.setMargins(0, (2 * density).toInt(), 0, (2 * density).toInt())
+                } else {
+                    dlp.width = (1 * density).toInt().coerceAtLeast(1)
+                    dlp.height = (24 * density).toInt()
+                    dlp.weight = 0f
+                    dlp.setMargins((2 * density).toInt(), 0, (2 * density).toInt(), 0)
+                }
+                v.layoutParams = dlp
+                continue
+            }
+            val child = v as? TextView ?: continue
+            val lp = child.layoutParams as? LinearLayout.LayoutParams ?: continue
+            if (isLandscape) {
+                lp.width = (46 * density).toInt()
+                lp.height = (38 * density).toInt()
+                lp.weight = 0f
+                lp.marginEnd = 0
+                lp.bottomMargin = 0
+                child.setPadding(0, (3 * density).toInt(), 0, (3 * density).toInt())
+                child.textSize = if (child.id == R.id.btnBubbleStop) 13f else 9.5f
+            } else {
+                lp.width = 0
+                lp.height = (38 * density).toInt()
+                lp.weight = 1f
+                lp.marginEnd = 0
+                lp.bottomMargin = 0
+                child.setPadding((2 * density).toInt(), (4 * density).toInt(), (2 * density).toInt(), (4 * density).toInt())
+                child.textSize = if (child.id == R.id.btnBubbleStop) 13f else 9.5f
+            }
+            child.layoutParams = lp
         }
 
         if (isLandscape) {
-            // Right edge vertically centered in fullscreen; user can drag to left or anywhere
-            params.x = (dm.widthPixels - (68 * density).toInt()).coerceAtLeast(0)
-            params.y = ((dm.heightPixels / 2) - (115 * density).toInt()).coerceAtLeast((12 * density).toInt())
+            // Compact vertical capsule on right edge; draggable to camera side or anywhere
+            params.x = (realW - (62 * density).toInt()).coerceAtLeast(0)
+            params.y = ((realH / 2) - (165 * density).toInt()).coerceAtLeast((8 * density).toInt())
         } else {
-            params.x = ((dm.widthPixels / 2) - (145 * density).toInt()).coerceAtLeast((8 * density).toInt())
-            params.y = (dm.heightPixels - (96 * density).toInt()).coerceAtLeast((16 * density).toInt())
+            params.x = ((realW - targetBarWidth) / 2).coerceAtLeast(0)
+            params.y = (realH - (104 * density).toInt()).coerceAtLeast((16 * density).toInt())
+        }
+        overlayView?.post {
+            clampOverlayToScreen()
+            if (drawerExpanded) positionDrawerSmartly()
         }
     }
 
@@ -646,16 +1150,23 @@ class BubbleDubService : Service() {
     private fun updateBubbleCaption(text: String) {
         val clean = text.trim()
         val show = captionsEnabled && clean.isNotEmpty()
+        val sizeSp = historyManager.getSubtitleSizeSp()
         tvBubbleCaption?.post {
-            tvBubbleCaption?.text = clean
+            tvBubbleCaption?.textSize = sizeSp
+            tvBubbleCaption?.text = if (show) clean else ""
             val vis = if (show) View.VISIBLE else View.GONE
             tvBubbleCaption?.visibility = vis
             captionOverlayView?.visibility = vis
         }
     }
 
+    private val abandonDuckRunnable = Runnable {
+        duckFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+    }
+
     private fun handleAudioFocusDuck(duck: Boolean) {
         val mgr = audioManager ?: return
+        handler.removeCallbacks(abandonDuckRunnable)
         if (duck) {
             if (duckFocusRequest == null) {
                 duckFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -669,12 +1180,22 @@ class BubbleDubService : Service() {
             }
             duckFocusRequest?.let { mgr.requestAudioFocus(it) }
         } else {
-            duckFocusRequest?.let { mgr.abandonAudioFocusRequest(it) }
+            if (!isRunning || !dubRequested) {
+                duckFocusRequest?.let { mgr.abandonAudioFocusRequest(it) }
+            } else {
+                handler.postDelayed(abandonDuckRunnable, 550L)
+            }
         }
     }
 
     private fun removeBubbleOverlay() {
         overlayView?.let { view ->
+            try {
+                windowManager?.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+        drawerOverlayView?.let { view ->
             try {
                 windowManager?.removeView(view)
             } catch (_: Exception) {
@@ -687,6 +1208,9 @@ class BubbleDubService : Service() {
             }
         }
         overlayView = null
+        drawerOverlayView = null
+        drawerParams = null
+        bubbleDrawerView = null
         bubbleBarView = null
         bubbleParams = null
         captionOverlayView = null
@@ -696,6 +1220,21 @@ class BubbleDubService : Service() {
         btnBubbleStart = null
         btnBubbleCc = null
         btnBubbleDub = null
+        btnBubbleMore = null
+        layoutBubbleTrackSection = null
+        btnBubbleTrack = null
+        bubbleTrackDropdown = null
+        bubbleTrackDropdownList = null
+        btnBubbleTargetEn = null
+        btnBubbleTargetSi = null
+        btnBubbleVoice = null
+        bubbleVoiceDropdown = null
+        bubbleVoiceDropdownList = null
+        btnBubbleSizeS = null
+        btnBubbleSizeM = null
+        btnBubbleSizeL = null
+        btnBubbleSizeXl = null
+        drawerExpanded = false
     }
 
     private fun stopBubble() {

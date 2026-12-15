@@ -193,6 +193,16 @@ class WatchHistoryManager(context: Context) {
         return prefs.getFloat(KEY_SUB_SIZE, 15f)
     }
 
+    fun saveTargetLang(lang: String) {
+        val norm = if (lang.trim().lowercase().startsWith("si")) "si" else "en"
+        prefs.edit().putString(KEY_TARGET_LANG, norm).apply()
+    }
+
+    fun getTargetLang(): String {
+        val raw = prefs.getString(KEY_TARGET_LANG, "en") ?: "en"
+        return if (raw.startsWith("si")) "si" else "en"
+    }
+
     private fun persist(list: List<WatchedVideo>) {
         val arr = JSONArray()
         for (item in list) {
@@ -219,6 +229,7 @@ class WatchHistoryManager(context: Context) {
         private const val KEY_DUB_PERCENT = "dub_percent"
         private const val KEY_SYNC_OFFSET = "sync_offset_sec"
         private const val KEY_SUB_SIZE = "subtitle_size_sp"
+        private const val KEY_TARGET_LANG = "target_lang"
         private const val DEFAULT_VOICE = "en-US-AndrewNeural"
         private const val MAX_HISTORY = 30
 

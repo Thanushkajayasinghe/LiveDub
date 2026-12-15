@@ -1,103 +1,162 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/bubbleBar"
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
-    android:gravity="center_horizontal"
-    android:orientation="vertical">
+    android:background="@drawable/bg_glass_pill"
+    android:gravity="center"
+    android:orientation="horizontal"
+    android:paddingHorizontal="8dp"
+    android:paddingVertical="6dp">
 
-    <!-- Draggable Glass Bubble Control Pill -->
-    <LinearLayout
-        android:id="@+id/bubbleBar"
+    <TextView
+        android:id="@+id/tvBubbleStatus"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:minHeight="38dp"
-        android:background="@drawable/bg_glass_page"
+        android:drawablePadding="2dp"
+        android:drawableTop="@drawable/ic_bubble_wave"
         android:gravity="center"
-        android:orientation="horizontal"
-        android:paddingHorizontal="10dp"
-        android:paddingVertical="4dp">
+        android:text="LiveDub"
+        android:textColor="#38BDF8"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/tvBubbleStatus"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginEnd="6dp"
-            android:text="Ready"
-            android:textColor="#94A3B8"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
 
-        <TextView
-            android:id="@+id/btnBubbleStart"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="6dp"
-            android:text="Start"
-            android:textColor="#10B981"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <TextView
+        android:id="@+id/btnBubbleStart"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_play"
+        android:gravity="center"
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="4dp"
+        android:text="Start"
+        android:textColor="#10B981"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/btnBubbleMinus"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="6dp"
-            android:text="-0.5s"
-            android:textColor="#3B82F6"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
 
-        <TextView
-            android:id="@+id/btnBubblePlus"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="6dp"
-            android:text="+0.5s"
-            android:textColor="#3B82F6"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <TextView
+        android:id="@+id/btnBubbleMinus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_rewind"
+        android:gravity="center"
+        android:paddingHorizontal="5dp"
+        android:paddingVertical="4dp"
+        android:text="-0.5s"
+        android:textColor="#E2E8F0"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/btnBubbleCc"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="6dp"
-            android:text="CC"
-            android:textColor="#10B981"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
 
-        <TextView
-            android:id="@+id/btnBubbleDub"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="6dp"
-            android:text="Dub"
-            android:textColor="#10B981"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+    <TextView
+        android:id="@+id/btnBubblePlus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_forward"
+        android:gravity="center"
+        android:paddingHorizontal="5dp"
+        android:paddingVertical="4dp"
+        android:text="+0.5s"
+        android:textColor="#E2E8F0"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/btnBubbleStop"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingHorizontal="6dp"
-            android:paddingVertical="5dp"
-            android:text="✕"
-            android:textColor="#EF4444"
-            android:textSize="14sp"
-            android:textStyle="bold" />
-    </LinearLayout>
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
+
+    <TextView
+        android:id="@+id/btnBubbleCc"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_cc"
+        android:gravity="center"
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="4dp"
+        android:text="CC"
+        android:textColor="#FFFFFF"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
+
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
+
+    <TextView
+        android:id="@+id/btnBubbleDub"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_wave"
+        android:gravity="center"
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="4dp"
+        android:text="Dub"
+        android:textColor="#FFFFFF"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
+
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
+
+    <TextView
+        android:id="@+id/btnBubbleMore"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:drawablePadding="1dp"
+        android:drawableTop="@drawable/ic_bubble_more"
+        android:gravity="center"
+        android:paddingHorizontal="5dp"
+        android:paddingVertical="4dp"
+        android:text="More"
+        android:textColor="#E2E8F0"
+        android:textSize="9.5sp"
+        android:textStyle="bold" />
+
+    <View
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:background="#22FFFFFF"
+        android:tag="div" />
+
+    <TextView
+        android:id="@+id/btnBubbleStop"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="4dp"
+        android:text="✕"
+        android:textColor="#E2E8F0"
+        android:textSize="14sp"
+        android:textStyle="bold" />
 
 </LinearLayout>

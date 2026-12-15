@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content">
+
+    <!-- Option 3: Frosted Smoky-Gray Glassmorphism Quick Settings Drawer -->
+    <LinearLayout
+        android:id="@+id/bubbleDrawer"
+        android:layout_width="256dp"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_glass_page"
+        android:orientation="vertical"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp">
+
+        <!-- Row 1: Caption Track + Inline Dropdown -->
+        <LinearLayout
+            android:id="@+id/layoutBubbleTrackSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Caption Track"
+                    android:textColor="#F8FAFC"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/btnBubbleTrack"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:ellipsize="end"
+                    android:gravity="center"
+                    android:maxWidth="136dp"
+                    android:maxLines="1"
+                    android:paddingHorizontal="12dp"
+                    android:text="Auto ▾"
+                    android:textColor="#F8FAFC"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <ScrollView
+                android:id="@+id/bubbleTrackDropdown"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/bubbleTrackDropdownList"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="4dp" />
+            </ScrollView>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#22FFFFFF" />
+        </LinearLayout>
+
+        <!-- Row 2: Language (English | Sinhala) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Language"
+                android:textColor="#F8FAFC"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/layoutLangSegment"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="2dp">
+
+                <TextView
+                    android:id="@+id/btnBubbleTargetEn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:gravity="center"
+                    android:paddingHorizontal="11dp"
+                    android:text="English"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnBubbleTargetSi"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:gravity="center"
+                    android:paddingHorizontal="11dp"
+                    android:text="Sinhala"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#22FFFFFF" />
+
+        <!-- Row 3: Voice + Inline Dropdown -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Voice"
+                android:textColor="#F8FAFC"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnBubbleVoice"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:drawablePadding="6dp"
+                android:drawableStart="@drawable/ic_bubble_wave"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxWidth="156dp"
+                android:maxLines="1"
+                android:paddingHorizontal="10dp"
+                android:text="Andrew ▾"
+                android:textColor="#F8FAFC"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/bubbleVoiceDropdown"
+            android:layout_width="match_parent"
+            android:layout_height="132dp"
+            android:layout_marginBottom="6dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/bubbleVoiceDropdownList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="4dp" />
+        </ScrollView>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#22FFFFFF" />
+
+        <!-- Row 4: Text Size -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Text Size"
+                android:textColor="#F8FAFC"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnBubbleSizeS"
+                android:layout_width="28dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="4dp"
+                android:gravity="center"
+                android:text="S"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnBubbleSizeM"
+                android:layout_width="28dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="4dp"
+                android:gravity="center"
+                android:text="M"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnBubbleSizeL"
+                android:layout_width="28dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="4dp"
+                android:gravity="center"
+                android:text="L"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnBubbleSizeXl"
+                android:layout_width="30dp"
+                android:layout_height="26dp"
+                android:gravity="center"
+                android:text="XL"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+</FrameLayout>

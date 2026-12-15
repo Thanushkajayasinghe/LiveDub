@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_dark">#0B0D12</color>
-    <color name="surface_dark">#151822</color>
-    <color name="surface_elevated">#1F2433</color>
-    <color name="stroke_subtle">#2A3042</color>
-    <color name="accent_blue">#3B82F6</color>
+    <color name="bg_dark">#0B0914</color>
+    <color name="surface_dark">#141122</color>
+    <color name="surface_elevated">#1F1A36</color>
+    <color name="stroke_subtle">#2E2747</color>
+    <color name="accent_blue">#6366F1</color>
+    <color name="accent_cyan">#06B6D4</color>
     <color name="accent_green">#10B981</color>
+    <color name="accent_pink">#EC4899</color>
     <color name="accent_red">#EF4444</color>
     <color name="accent_purple">#8B5CF6</color>
     <color name="text_primary">#F8FAFC</color>
