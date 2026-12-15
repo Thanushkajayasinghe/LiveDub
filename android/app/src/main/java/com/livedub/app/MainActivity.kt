@@ -1,0 +1,1188 @@
+package com.livedub.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.livedub.app.databinding.ActivityMainBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var historyManager: WatchHistoryManager
+    private lateinit var audioMixer: AudioMixer
+    private lateinit var dubEngine: DubSyncEngine
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var pendingSeekSeconds: Long = 0L
+    private var pendingSeekVideoId: String? = null
+    private var currentVideoId: String? = null
+    private var currentVideoUrl: String = ""
+    private var currentVideoTitle: String = "YouTube"
+    private var duckPercent: Int = 15
+    private var dubPercent: Int = 100
+    private var syncOffsetSec: Float = 0.0f
+    private var subtitleSizeSp: Float = 15f
+    private var dubVoiceEnabled: Boolean = true
+    private var captionsEnabled: Boolean = true
+
+    private var availableLanguages: List<SubtitleLanguage> = emptyList()
+    private var selectedLangCode: String? = null
+
+    private var customFullscreenView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var lastBackPressedMs: Long = 0L
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val thumbHttp = OkHttpClient()
+    private val thumbCache = LruCache<String, Bitmap>(20)
+
+    private val progressTracker = object : Runnable {
+        override fun run() {
+            saveCurrentPlayerProgress(onlyIfPlaying = true)
+            handler.postDelayed(this, 5000L)
+        }
+    }
+
+    private val syncTicker = object : Runnable {
+        override fun run() {
+            if (!dubEngine.isActiveDubbing) return
+            val js = """
+                (function() {
+                    var v = document.querySelector('video');
+                    if (!v) return null;
+                    return JSON.stringify({
+                        t: v.currentTime || 0,
+                        p: !!v.paused,
+                        r: v.playbackRate || 1.0,
+                        ad: !!document.querySelector('.ad-showing')
+                    });
+                })();
+            """.trimIndent()
+            var nextDelayMs = 200L
+            binding.webView.evaluateJavascript(js) { raw ->
+                if (!dubEngine.isActiveDubbing) return@evaluateJavascript
+                val unquoted = unquoteJsResult(raw)
+                if (unquoted != null) {
+                    try {
+                        val obj = JSONObject(unquoted)
+                        val t = obj.optDouble("t", -1.0)
+                        val p = obj.optBoolean("p", true)
+                        val r = obj.optDouble("r", 1.0).toFloat()
+                        val ad = obj.optBoolean("ad", false)
+                        if (p) {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            nextDelayMs = 1000L
+                        } else {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            nextDelayMs = 200L
+                        }
+                        if (t >= 0.0) {
+                            dubEngine.onVideoTick(t, p || ad, r)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                handler.removeCallbacks(this)
+                if (dubEngine.isActiveDubbing) {
+                    handler.postDelayed(this, nextDelayMs)
+                }
+            }
+        }
+    }
+
+    private var pendingBubbleUrl: String? = null
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        pendingBubbleUrl?.let { url ->
+            pendingBubbleUrl = null
+            launchBubbleMode(url)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        historyManager = WatchHistoryManager(this)
+        duckPercent = historyManager.getDuckPercent()
+        dubPercent = historyManager.getDubPercent()
+        syncOffsetSec = historyManager.getSyncOffsetSec()
+        subtitleSizeSp = historyManager.getSubtitleSizeSp()
+
+        audioMixer = AudioMixer(
+            onOriginalVolume = { vol -> setPlayerVolume(vol) },
+            onSubtitleActive = { textEn, textSrc -> updateOnVideoCaption(textEn, textSrc) }
+        ).apply {
+            duckFraction = duckPercent / 100f
+            dubVolume = dubPercent / 100f
+        }
+
+        dubEngine = DubSyncEngine(
+            context = this,
+            mixer = audioMixer,
+            onStatus = { msg ->
+                binding.tvStatus.text = msg
+                binding.progressPrep.visibility =
+                    if (msg.startsWith("Preparing") || msg.startsWith("Reconnecting")) View.VISIBLE
+                    else View.GONE
+                updateDubButton()
+            },
+            onLanguagesLoaded = { langName, langs ->
+                availableLanguages = langs
+                binding.btnLang.isEnabled = langs.isNotEmpty()
+                binding.btnLang.text = "Lang: $langName"
+            }
+        ).apply {
+            this.syncOffsetSec = this@MainActivity.syncOffsetSec
+        }
+
+        setupWebView()
+        setupControls()
+        setupBackNavigation()
+
+        val sharedUrl = extractSharedUrl(intent)
+        if (sharedUrl != null) {
+            handleIncomingShareUrl(sharedUrl)
+        } else {
+            showHomePage()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractSharedUrl(intent)?.let { sharedUrl ->
+            handleIncomingShareUrl(sharedUrl)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applySplitScreenLayout(isInMultiWindowMode)
+        handler.postDelayed(progressTracker, 5000L)
+        if (dubEngine.isActiveDubbing) {
+            handler.removeCallbacks(syncTicker)
+            handler.post(syncTicker)
+        }
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        applySplitScreenLayout(isInMultiWindowMode)
+    }
+
+    override fun onPause() {
+        saveCurrentPlayerProgress(onlyIfPlaying = false)
+        handler.removeCallbacks(progressTracker)
+        handler.removeCallbacks(syncTicker)
+        audioMixer.pauseClip()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(syncTicker)
+        handler.removeCallbacks(progressTracker)
+        dubEngine.stop()
+        super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWebView() {
+        val settings: WebSettings = binding.webView.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.loadWithOverviewMode = true
+        settings.useWideViewPort = true
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(binding.webView, true)
+
+        binding.webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                return !(url.startsWith("http://") || url.startsWith("https://"))
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null) {
+                    binding.etUrl.setText(url)
+                    injectCleanVideoPlayerJs()
+                    applyPendingSeekIfReady(url)
+                }
+            }
+        }
+
+        binding.webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (customFullscreenView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customFullscreenView = view
+                customViewCallback = callback
+                binding.topBar.visibility = View.GONE
+                binding.videoContainer.visibility = View.GONE
+                binding.bottomCard.visibility = View.GONE
+                binding.fullscreenContainer.addView(view, 0)
+                binding.fullscreenContainer.visibility = View.VISIBLE
+                binding.tvVideoCaptionFs.bringToFront()
+                setFullscreenSystemUi(true)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+
+            override fun onHideCustomView() {
+                setFullscreenSystemUi(false)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                binding.fullscreenContainer.visibility = View.GONE
+                customFullscreenView?.let { binding.fullscreenContainer.removeView(it) }
+                customFullscreenView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+                binding.topBar.visibility = View.VISIBLE
+                binding.videoContainer.visibility = View.VISIBLE
+                binding.bottomCard.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun setupControls() {
+        binding.seekDuckVol.progress = duckPercent
+        binding.tvDuckLabel.text = "Orig: $duckPercent%"
+        binding.seekDubVol.progress = dubPercent
+        binding.tvDubLabel.text = "Dub: $dubPercent%"
+        updateVoiceChip()
+        updateDubVoiceChip()
+        updateCcChip()
+        updateSyncOffsetUi()
+        updateSubtitleStyleUi()
+
+        binding.btnPaste.setOnClickListener { pasteFromClipboardAndLoad() }
+        binding.btnEmptyPaste.setOnClickListener { pasteFromClipboardAndLoad() }
+
+        binding.btnGo.setOnClickListener {
+            val raw = binding.etUrl.text.toString().trim()
+            if (raw.isNotEmpty()) {
+                val url = if (raw.startsWith("http://") || raw.startsWith("https://")) raw
+                else "https://$raw"
+                loadYouTubeUrl(url)
+            }
+        }
+
+        binding.etUrl.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) {
+                binding.btnGo.performClick()
+                true
+            } else false
+        }
+
+        binding.btnHome.setOnClickListener {
+            saveCurrentPlayerProgress()
+            stopDubbing()
+            showHomePage()
+        }
+        binding.btnHistory.setOnClickListener { showHistoryPage() }
+        binding.btnWishlist.setOnClickListener { showWishlistPage() }
+        binding.btnVoice.setOnClickListener { showVoicePickerDialog() }
+        binding.btnSettings.setOnClickListener { showSettingsPage() }
+        binding.btnLang.setOnClickListener { showLanguagePickerDialog() }
+
+        binding.btnAddToWish.setOnClickListener {
+            val vid = currentVideoId
+            if (vid != null) {
+                historyManager.addToWishlist(vid, currentVideoUrl, currentVideoTitle)
+                Toast.makeText(this, "Added to Wishlist", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Open a video first", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnWishlistBack.setOnClickListener { binding.wishlistPage.visibility = View.GONE }
+        binding.btnWishlistPaste.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            if (!clipText.isNullOrEmpty()) {
+                val url = Regex("https?://\\S+").find(clipText)?.value ?: clipText
+                binding.etWishlistUrl.setText(url)
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        }
+        binding.btnWishlistAdd.setOnClickListener {
+            val raw = binding.etWishlistUrl.text.toString().trim()
+            val vid = WatchHistoryManager.extractVideoId(raw)
+            if (vid != null) {
+                val cleanUrl = "https://www.youtube.com/watch?v=$vid"
+                historyManager.addToWishlist(vid, cleanUrl, "YouTube ($vid)")
+                binding.etWishlistUrl.setText("")
+                renderWishlistPageList()
+                Toast.makeText(this, "Added to Wishlist", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Enter a valid YouTube URL", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnHistoryBack.setOnClickListener { binding.historyPage.visibility = View.GONE }
+        binding.btnHistoryClear.setOnClickListener {
+            for (item in historyManager.getHistory()) {
+                historyManager.deleteVideo(item.videoId)
+            }
+            renderHistoryPageList()
+            renderRecentHomeCards()
+            Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnSettingsBack.setOnClickListener { binding.settingsPage.visibility = View.GONE }
+        binding.btnSaveSettings.setOnClickListener {
+            historyManager.saveServerUrl(binding.etSettingsServerUrl.text.toString())
+            historyManager.saveAuthToken(binding.etSettingsToken.text.toString())
+            Toast.makeText(this, "Server settings saved", Toast.LENGTH_SHORT).show()
+            binding.settingsPage.visibility = View.GONE
+        }
+        binding.btnSettingsClearCache.setOnClickListener {
+            dubEngine.clearAllLocalCache()
+            updateCacheSizeLabel()
+            Toast.makeText(this, "Audio cache deleted", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnSettingsClearHistory.setOnClickListener {
+            for (item in historyManager.getHistory()) {
+                historyManager.deleteVideo(item.videoId)
+            }
+            renderRecentHomeCards()
+            Toast.makeText(this, "Watch history cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnToggleDubVoice.setOnClickListener {
+            dubVoiceEnabled = !dubVoiceEnabled
+            audioMixer.updateDubVoiceEnabled(dubVoiceEnabled)
+            updateDubVoiceChip()
+            if (dubEngine.isActiveDubbing) {
+                binding.tvStatus.text = if (dubVoiceEnabled) "Dubbing Active" else "Subtitles Only"
+            }
+        }
+
+        binding.btnToggleCc.setOnClickListener {
+            captionsEnabled = !captionsEnabled
+            updateCcChip()
+            if (!captionsEnabled) {
+                updateOnVideoCaption("", "")
+            }
+        }
+
+        binding.btnSyncMinus.setOnClickListener { adjustSyncOffset(-0.5f) }
+        binding.btnSyncReset.setOnClickListener {
+            syncOffsetSec = 0.0f
+            historyManager.saveSyncOffsetSec(0.0f)
+            dubEngine.syncOffsetSec = 0.0f
+            updateSyncOffsetUi()
+        }
+        binding.btnSyncPlus.setOnClickListener { adjustSyncOffset(0.5f) }
+
+        binding.btnSubSize.setOnClickListener {
+            subtitleSizeSp = when {
+                subtitleSizeSp < 14f -> 15f
+                subtitleSizeSp < 18f -> 19f
+                else -> 12f
+            }
+            historyManager.saveSubtitleSizeSp(subtitleSizeSp)
+            updateSubtitleStyleUi()
+        }
+
+        binding.btnMixer.setOnClickListener {
+            binding.mixerPanel.visibility =
+                if (binding.mixerPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+
+        binding.seekDuckVol.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                duckPercent = progress
+                binding.tvDuckLabel.text = "Orig: $duckPercent%"
+                historyManager.saveDuckPercent(duckPercent)
+                audioMixer.updateDuckFraction(duckPercent / 100f)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        binding.seekDubVol.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                dubPercent = progress
+                binding.tvDubLabel.text = "Dub: $dubPercent%"
+                historyManager.saveDubPercent(dubPercent)
+                audioMixer.updateDubVolume(dubPercent / 100f)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        binding.btnToggleDub.setOnClickListener {
+            if (dubEngine.isActiveDubbing) {
+                stopDubbing()
+            } else {
+                startDubbingForCurrentVideo()
+            }
+        }
+
+        binding.btnBubbleMode.setOnClickListener {
+            val url = currentVideoUrl.ifBlank { binding.etUrl.text.toString().trim() }
+            launchBubbleMode(url)
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (customFullscreenView != null) {
+                    binding.webView.webChromeClient?.onHideCustomView()
+                    return
+                }
+                if (binding.historyPage.visibility == View.VISIBLE) {
+                    binding.historyPage.visibility = View.GONE
+                    return
+                }
+                if (binding.wishlistPage.visibility == View.VISIBLE) {
+                    binding.wishlistPage.visibility = View.GONE
+                    return
+                }
+                if (binding.settingsPage.visibility == View.VISIBLE) {
+                    binding.settingsPage.visibility = View.GONE
+                    return
+                }
+                if (binding.emptyState.visibility != View.VISIBLE) {
+                    saveCurrentPlayerProgress()
+                    stopDubbing()
+                    showHomePage()
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressedMs < 2000L) {
+                    finish()
+                } else {
+                    lastBackPressedMs = now
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Press back again to exit LiveDub",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        })
+    }
+
+    private fun pasteFromClipboardAndLoad() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        if (!clipText.isNullOrEmpty()) {
+            val url = Regex("https?://\\S+").find(clipText)?.value ?: clipText
+            binding.etUrl.setText(url)
+            loadYouTubeUrl(url)
+        } else {
+            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showHomePage() {
+        binding.historyPage.visibility = View.GONE
+        binding.wishlistPage.visibility = View.GONE
+        binding.settingsPage.visibility = View.GONE
+        renderRecentHomeCards()
+        showEmptyState(true)
+    }
+
+    private fun showHistoryPage() {
+        binding.wishlistPage.visibility = View.GONE
+        binding.settingsPage.visibility = View.GONE
+        renderHistoryPageList()
+        binding.historyPage.visibility = View.VISIBLE
+        binding.historyPage.bringToFront()
+    }
+
+    private fun showWishlistPage() {
+        binding.historyPage.visibility = View.GONE
+        binding.settingsPage.visibility = View.GONE
+        renderWishlistPageList()
+        binding.wishlistPage.visibility = View.VISIBLE
+        binding.wishlistPage.bringToFront()
+    }
+
+    private fun showSettingsPage() {
+        binding.historyPage.visibility = View.GONE
+        binding.wishlistPage.visibility = View.GONE
+        binding.etSettingsServerUrl.setText(
+            historyManager.getServerUrl(getString(R.string.default_server_url))
+        )
+        binding.etSettingsToken.setText(historyManager.getAuthToken())
+        updateCacheSizeLabel()
+        binding.settingsPage.visibility = View.VISIBLE
+        binding.settingsPage.bringToFront()
+    }
+
+    private fun updateCacheSizeLabel() {
+        val mb = dubEngine.getLocalCacheSizeBytes() / (1024.0 * 1024.0)
+        binding.tvCacheSizeInfo.text = String.format("Local Audio Cache: %.2f MB", mb)
+    }
+
+    private fun renderRecentHomeCards() {
+        val recent = historyManager.getHistory().take(2)
+        binding.recentVideosContainer.removeAllViews()
+        if (recent.isEmpty()) {
+            binding.tvRecentHeader.visibility = View.GONE
+            return
+        }
+        binding.tvRecentHeader.visibility = View.VISIBLE
+        for (item in recent) {
+            binding.recentVideosContainer.addView(
+                buildVideoCard(
+                    videoId = item.videoId,
+                    title = item.title,
+                    subtitle = "▶ Resume at ${WatchHistoryManager.formatDuration(item.positionSeconds)}",
+                    onOpen = {
+                        loadYouTubeUrl(item.url, resumeFromSeconds = item.positionSeconds)
+                    },
+                    onDelete = null
+                )
+            )
+        }
+    }
+
+    private fun renderHistoryPageList() {
+        val items = historyManager.getHistory().take(10)
+        binding.historyListContainer.removeAllViews()
+        if (items.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "No watched videos yet."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 14f
+                setPadding(16, 48, 16, 16)
+            }
+            binding.historyListContainer.addView(emptyTv)
+            return
+        }
+        for (item in items) {
+            binding.historyListContainer.addView(
+                buildVideoCard(
+                    videoId = item.videoId,
+                    title = item.title,
+                    subtitle = "▶ Resume at ${WatchHistoryManager.formatDuration(item.positionSeconds)}",
+                    onOpen = {
+                        binding.historyPage.visibility = View.GONE
+                        loadYouTubeUrl(item.url, resumeFromSeconds = item.positionSeconds)
+                    },
+                    onDelete = {
+                        historyManager.deleteVideo(item.videoId)
+                        renderHistoryPageList()
+                        renderRecentHomeCards()
+                    }
+                )
+            )
+        }
+    }
+
+    private fun renderWishlistPageList() {
+        val items = historyManager.getWishlist()
+        binding.wishlistListContainer.removeAllViews()
+        if (items.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "Your wishlist is empty.\nPaste or share videos to watch later."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 14f
+                setPadding(16, 48, 16, 16)
+            }
+            binding.wishlistListContainer.addView(emptyTv)
+            return
+        }
+        for (item in items) {
+            binding.wishlistListContainer.addView(
+                buildVideoCard(
+                    videoId = item.videoId,
+                    title = item.title,
+                    subtitle = "Tap to watch",
+                    onOpen = {
+                        binding.wishlistPage.visibility = View.GONE
+                        loadYouTubeUrl(item.url)
+                    },
+                    onDelete = {
+                        historyManager.removeFromWishlist(item.videoId)
+                        renderWishlistPageList()
+                    }
+                )
+            )
+        }
+    }
+
+    private fun buildVideoCard(
+        videoId: String,
+        title: String,
+        subtitle: String,
+        onOpen: () -> Unit,
+        onDelete: (() -> Unit)?
+    ): View {
+        val dp = resources.displayMetrics.density
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bg_glass_pill)
+            setPadding((10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = (10 * dp).toInt()
+            layoutParams = lp
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onOpen() }
+        }
+
+        val thumbFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams((104 * dp).toInt(), (60 * dp).toInt())
+            setBackgroundColor(getColor(R.color.bg_dark))
+        }
+        val ivThumb = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        val ivPlayBadge = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply {
+                gravity = Gravity.CENTER
+            }
+            setImageResource(android.R.drawable.ic_media_play)
+            setColorFilter(getColor(R.color.text_primary))
+            setBackgroundResource(R.drawable.bg_glass_caption)
+            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+        }
+        thumbFrame.addView(ivThumb)
+        thumbFrame.addView(ivPlayBadge)
+        loadThumbnailAsync(videoId, ivThumb)
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = (10 * dp).toInt()
+            }
+        }
+        val tvTitle = TextView(this).apply {
+            text = title
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 13f
+            maxLines = 2
+        }
+        val tvTime = TextView(this).apply {
+            text = subtitle
+            setTextColor(getColor(R.color.accent_green))
+            textSize = 11f
+            setPadding(0, (4 * dp).toInt(), 0, 0)
+        }
+        textCol.addView(tvTitle)
+        textCol.addView(tvTime)
+
+        card.addView(thumbFrame)
+        card.addView(textCol)
+
+        if (onDelete != null) {
+            val btnDel = TextView(this).apply {
+                text = "✕"
+                setTextColor(getColor(R.color.accent_red))
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+                setOnClickListener { onDelete() }
+            }
+            card.addView(btnDel)
+        }
+        return card
+    }
+
+    private fun loadThumbnailAsync(videoId: String, target: ImageView) {
+        thumbCache.get(videoId)?.let { cached ->
+            target.setImageBitmap(cached)
+            return
+        }
+        uiScope.launch(Dispatchers.IO) {
+            val bmp = try {
+                val url = "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
+                thumbHttp.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else resp.body?.bytes()?.let { bytes ->
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (bmp != null) {
+                thumbCache.put(videoId, bmp)
+                withContext(Dispatchers.Main) {
+                    target.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    private fun showEmptyState(show: Boolean) {
+        binding.emptyState.visibility = if (show) View.VISIBLE else View.GONE
+        binding.webView.visibility = if (show) View.INVISIBLE else View.VISIBLE
+        if (show) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        applySplitScreenLayout(isInMultiWindowMode)
+    }
+
+    private fun applySplitScreenLayout(inSplit: Boolean) {
+        if (customFullscreenView != null) return
+        val videoVisible = binding.emptyState.visibility != View.VISIBLE
+        val hideBars = inSplit && videoVisible
+        binding.topBar.visibility = if (hideBars) View.GONE else View.VISIBLE
+        binding.bottomCard.visibility = if (hideBars) View.GONE else View.VISIBLE
+    }
+
+    private fun loadYouTubeUrl(rawUrl: String, resumeFromSeconds: Long? = null) {
+        val videoId = WatchHistoryManager.extractVideoId(rawUrl)
+        if (videoId == null) {
+            Toast.makeText(this, "Please enter a valid YouTube video URL", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        stopDubbing()
+        selectedLangCode = null
+        availableLanguages = emptyList()
+        binding.btnLang.isEnabled = false
+        binding.btnLang.text = "Lang: Auto"
+
+        val urlStart = WatchHistoryManager.extractStartSeconds(rawUrl)
+        val savedStart = historyManager.getPositionForVideo(videoId)
+        val targetSeconds = resumeFromSeconds
+            ?: if (urlStart > 0L) urlStart else savedStart
+
+        currentVideoId = videoId
+        currentVideoUrl = "https://www.youtube.com/watch?v=$videoId"
+        currentVideoTitle = "YouTube ($videoId)"
+        pendingSeekVideoId = videoId
+        pendingSeekSeconds = targetSeconds
+
+        binding.tvResumeInfo.text = if (targetSeconds > 0L) {
+            "Resume: ${WatchHistoryManager.formatDuration(targetSeconds)}"
+        } else ""
+
+        val watchUrl = if (targetSeconds > 0L) {
+            "https://m.youtube.com/watch?v=$videoId&t=${targetSeconds}s"
+        } else {
+            "https://m.youtube.com/watch?v=$videoId"
+        }
+        binding.etUrl.setText(currentVideoUrl)
+        binding.historyPage.visibility = View.GONE
+        binding.wishlistPage.visibility = View.GONE
+        binding.settingsPage.visibility = View.GONE
+        showEmptyState(false)
+        binding.webView.loadUrl(watchUrl)
+    }
+
+    private fun injectCleanVideoPlayerJs() {
+        val js = """
+            (function() {
+                if (!document.getElementById('ld-clean-style')) {
+                    var st = document.createElement('style');
+                    st.id = 'ld-clean-style';
+                    st.textContent = 'ytm-mobile-topbar-renderer, ytm-related-chips-cloud-renderer, ytm-item-section-renderer, ytm-comments-entry-point-header-renderer, ytm-watch-next-secondary-results-renderer, .related-chips-slot-wrapper, .ytp-caption-window-container, .caption-window, .captions-text, ytm-caption-window-container { display: none !important; }';
+                    document.head.appendChild(st);
+                }
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    private fun applyPendingSeekIfReady(currentUrl: String) {
+        val targetId = pendingSeekVideoId ?: return
+        val targetSec = pendingSeekSeconds
+        if (targetSec <= 0L) return
+        val currentId = WatchHistoryManager.extractVideoId(currentUrl)
+        if (currentId != targetId) return
+
+        val delays = longArrayOf(800L, 2000L, 4000L)
+        for (delay in delays) {
+            handler.postDelayed({
+                if (pendingSeekVideoId != targetId || pendingSeekSeconds <= 0L) return@postDelayed
+                val js = """
+                    (function() {
+                        var v = document.querySelector('video');
+                        if (v && v.readyState >= 1) {
+                            if (Math.abs(v.currentTime - $targetSec) > 5) {
+                                v.currentTime = $targetSec;
+                            }
+                            return 'seeked';
+                        }
+                        return 'waiting';
+                    })();
+                """.trimIndent()
+                binding.webView.evaluateJavascript(js) { res ->
+                    if (res?.contains("seeked") == true) {
+                        pendingSeekSeconds = 0L
+                    }
+                }
+            }, delay)
+        }
+    }
+
+    private fun startDubbingForCurrentVideo() {
+        val videoId = currentVideoId
+        if (videoId == null) {
+            Toast.makeText(this, "Open or paste a YouTube video first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val js = """
+            (function() {
+                var v = document.querySelector('video');
+                return v ? (v.currentTime || 0) : 0;
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js) { raw ->
+            val currentSec = raw?.trim()?.toDoubleOrNull() ?: 0.0
+
+            val serverUrl = historyManager.getServerUrl(getString(R.string.default_server_url))
+            val token = historyManager.getAuthToken()
+            val voice = historyManager.getSelectedVoice()
+
+            dubEngine.start(
+                videoId = videoId,
+                startSeconds = currentSec,
+                serverUrl = serverUrl,
+                authToken = token,
+                voice = voice,
+                lang = selectedLangCode
+            )
+            updateDubButton()
+            handler.removeCallbacks(syncTicker)
+            handler.post(syncTicker)
+        }
+    }
+
+    private fun stopDubbing() {
+        handler.removeCallbacks(syncTicker)
+        dubEngine.stop()
+        setPlayerVolume(1.0f)
+        updateOnVideoCaption("", "")
+        binding.progressPrep.visibility = View.GONE
+        binding.tvStatus.text = "Ready to dub"
+        updateDubButton()
+    }
+
+    private fun updateDubButton() {
+        if (dubEngine.isActiveDubbing) {
+            binding.btnToggleDub.text = "Stop Dubbing"
+            binding.btnToggleDub.backgroundTintList =
+                ColorStateList.valueOf(getColor(R.color.accent_red))
+        } else {
+            binding.btnToggleDub.text = "Start Dubbing"
+            binding.btnToggleDub.backgroundTintList =
+                ColorStateList.valueOf(getColor(R.color.accent_blue))
+        }
+    }
+
+    private fun updateVoiceChip() {
+        val currentId = historyManager.getSelectedVoice()
+        val match = DubSyncEngine.DEFAULT_VOICES.firstOrNull { it.id == currentId }
+        binding.btnVoice.text = match?.name ?: "Voice"
+    }
+
+    private fun updateDubVoiceChip() {
+        if (dubVoiceEnabled) {
+            binding.btnToggleDubVoice.text = "Dub: ON"
+            binding.btnToggleDubVoice.setTextColor(getColor(R.color.accent_green))
+        } else {
+            binding.btnToggleDubVoice.text = "Dub: OFF"
+            binding.btnToggleDubVoice.setTextColor(getColor(R.color.text_secondary))
+        }
+    }
+
+    private fun updateCcChip() {
+        if (captionsEnabled) {
+            binding.btnToggleCc.text = "CC: ON"
+            binding.btnToggleCc.setTextColor(getColor(R.color.accent_green))
+        } else {
+            binding.btnToggleCc.text = "CC: OFF"
+            binding.btnToggleCc.setTextColor(getColor(R.color.text_secondary))
+        }
+    }
+
+    private fun adjustSyncOffset(delta: Float) {
+        syncOffsetSec = (syncOffsetSec + delta).coerceIn(-5.0f, 5.0f)
+        historyManager.saveSyncOffsetSec(syncOffsetSec)
+        dubEngine.syncOffsetSec = syncOffsetSec
+        updateSyncOffsetUi()
+    }
+
+    private fun updateSyncOffsetUi() {
+        val sign = if (syncOffsetSec > 0f) "+" else ""
+        binding.tvSyncOffset.text = String.format("Sync: %s%.1fs", sign, syncOffsetSec)
+    }
+
+    private fun updateSubtitleStyleUi() {
+        binding.tvVideoCaption.textSize = subtitleSizeSp
+        binding.tvVideoCaptionFs.textSize = subtitleSizeSp + 1f
+        val sizeLabel = when {
+            subtitleSizeSp < 14f -> "S"
+            subtitleSizeSp < 18f -> "M"
+            else -> "L"
+        }
+        binding.btnSubSize.text = "Size: $sizeLabel"
+    }
+
+    private fun updateOnVideoCaption(textEn: String, @Suppress("UNUSED_PARAMETER") textSrc: String) {
+        val display = textEn.trim()
+        val show = captionsEnabled && display.isNotEmpty()
+        val isFs = customFullscreenView != null
+        binding.tvVideoCaption.text = display
+        binding.tvVideoCaption.visibility = if (show && !isFs) View.VISIBLE else View.GONE
+        binding.tvVideoCaptionFs.text = display
+        binding.tvVideoCaptionFs.visibility = if (show && isFs) View.VISIBLE else View.GONE
+    }
+
+    private fun setFullscreenSystemUi(fullscreen: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, binding.fullscreenContainer)
+        if (fullscreen) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun setPlayerVolume(vol: Float) {
+        val clamped = vol.coerceIn(0f, 1f)
+        val js = """
+            (function() {
+                var v = document.querySelector('video');
+                if (v) { v.volume = $clamped; }
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    private fun saveCurrentPlayerProgress(onlyIfPlaying: Boolean = false) {
+        val videoId = currentVideoId ?: return
+        val js = """
+            (function() {
+                if (window.__ldState) return window.__ldState();
+                var v = document.querySelector('video');
+                if (!v) return null;
+                return JSON.stringify({
+                    t: v.currentTime || 0,
+                    p: !!v.paused,
+                    r: v.playbackRate || 1.0,
+                    title: document.title || 'YouTube'
+                });
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js) { raw ->
+            val unquoted = unquoteJsResult(raw) ?: return@evaluateJavascript
+            try {
+                val obj = JSONObject(unquoted)
+                val paused = obj.optBoolean("p", false)
+                if (onlyIfPlaying && paused) return@evaluateJavascript
+                val sec = obj.optDouble("t", -1.0).toLong()
+                val rawTitle = obj.optString("title", "").replace(" - YouTube", "").trim()
+                val title = rawTitle.ifBlank { currentVideoTitle }
+                currentVideoTitle = title
+                if (sec > 0L) {
+                    historyManager.saveProgress(videoId, currentVideoUrl, title, sec)
+                    binding.tvResumeInfo.text =
+                        "Saved: ${WatchHistoryManager.formatDuration(sec)}"
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun showVoicePickerDialog() {
+        val serverUrl = historyManager.getServerUrl(getString(R.string.default_server_url))
+        val token = historyManager.getAuthToken()
+        dubEngine.fetchVoices(serverUrl, token) { voices ->
+            val currentId = historyManager.getSelectedVoice()
+            val labels = voices.map { v ->
+                val mark = if (v.id == currentId) "✓ " else ""
+                "$mark${v.name}"
+            }.toTypedArray()
+
+            AlertDialog.Builder(this)
+                .setTitle("Select Dubbing Voice")
+                .setItems(labels) { _, which ->
+                    val chosen = voices[which]
+                    historyManager.saveSelectedVoice(chosen.id)
+                    updateVoiceChip()
+                    Toast.makeText(this, "Voice: ${chosen.name}", Toast.LENGTH_SHORT).show()
+                    if (dubEngine.isActiveDubbing) {
+                        startDubbingForCurrentVideo()
+                    }
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+    }
+
+    private fun showLanguagePickerDialog() {
+        if (availableLanguages.isEmpty()) return
+        val labels = availableLanguages.map { lang ->
+            val tag = if (lang.generated) " (Auto)" else ""
+            "${lang.name} [${lang.code}]$tag"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Subtitle Source Language")
+            .setItems(labels) { _, which ->
+                val chosen = availableLanguages[which]
+                selectedLangCode = chosen.code
+                if (dubEngine.isActiveDubbing) {
+                    startDubbingForCurrentVideo()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun handleIncomingShareUrl(sharedUrl: String) {
+        val options = arrayOf(
+            "Play in LiveDub (Exact Sync & 15% Vol)",
+            "Floating Bubble over YouTube (Low Battery)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Choose Dubbing Mode")
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    loadYouTubeUrl(sharedUrl)
+                } else {
+                    launchBubbleMode(sharedUrl)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun launchBubbleMode(rawUrl: String) {
+        val videoId = WatchHistoryManager.extractVideoId(rawUrl) ?: ""
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Grant 'Display over other apps' for the floating bubble",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            return
+        }
+        if (!DubNotificationListener.isNotificationAccessEnabled(this)) {
+            Toast.makeText(
+                this,
+                "Enable 'LiveDub Media Sync' in Notification Access so the bubble syncs with YouTube",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBubbleUrl = rawUrl
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        stopDubbing()
+        val startSec = if (videoId.isNotEmpty()) {
+            val urlStart = WatchHistoryManager.extractStartSeconds(rawUrl)
+            val savedStart = historyManager.getPositionForVideo(videoId)
+            if (urlStart > 0L) urlStart else savedStart
+        } else {
+            0L
+        }
+
+        val serviceIntent = Intent(this, BubbleDubService::class.java).apply {
+            action = BubbleDubService.ACTION_START
+            putExtra(BubbleDubService.EXTRA_VIDEO_ID, videoId)
+            putExtra(BubbleDubService.EXTRA_START_SECONDS, startSec.toDouble())
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+        moveTaskToBack(true)
+    }
+
+    private fun extractSharedUrl(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_SEND || intent.type != "text/plain") return null
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+        val regex = Regex("https?://\\S+")
+        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '"', '\'')
+    }
+
+    private fun unquoteJsResult(raw: String?): String? {
+        if (raw == null || raw == "null" || raw == "\"null\"") return null
+        return if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length >= 2) {
+            raw.substring(1, raw.length - 1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else raw
+    }
+}
