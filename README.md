@@ -1,11 +1,13 @@
-# LiveDub — Live AI Dubbing & English Subtitles for YouTube (Android)
+# LiveDub — Live AI Dubbing & Subtitles for YouTube (Android)
 
-LiveDub translates and dubs non-English YouTube videos into English in real time with synced AI voices and English subtitles.
+LiveDub translates and dubs non-English YouTube videos into **English** or **Sinhala** in real time with synced AI voices and subtitles.
 
 ## Features
 - **In-App YouTube Player:** Browse or paste any YouTube URL, or share directly from YouTube / Morphe YouTube.
-- **Floating Bubble Mode:** Watch inside the official YouTube or Morphe YouTube app with a draggable floating control bar (`Start`/`Pause`, `-0.5s`/`+0.5s` sync nudge, `CC`, `Dub`, `✕`) and floating English subtitles. Automatically switches to a vertical sidebar in fullscreen/landscape.
+- **Floating Bubble Mode:** Watch inside the official YouTube or Morphe YouTube app with a draggable floating control bar (`Start`/`Pause`, `-0.5s`/`+0.5s` sync nudge, `CC`, `Dub`, `More`, `✕`) and full-width fullscreen subtitles. Automatically switches to a vertical sidebar in landscape/fullscreen.
+- **Floating Quick Settings (`More`):** Switch **Caption Track**, **Language** (English / Sinhala), **Voice**, **Text Size** (`S / M / L / XL`), and **Boost** (`0–12 dB` dubbed voice clarity over YouTube background audio) right from the overlay.
 - **Auto Voice & Multi-Speaker Support:** Automatically picks male/female voices or lets you choose your preferred voice.
+- **Multi-Key Gemini Rotation & Local AI Fallback:** Supports comma-separated Gemini API keys (`key1,key2,...`) with automatic `gemini-3.5-flash-lite` → `gemini-3.6-flash` → local Ollama (`translategemma:4b`) → Google Translate fallback.
 - **Captionless Video Fallback:** Uses `yt-dlp` + `ffmpeg` + Gemini audio transcription when a video has no captions.
 - **Watch History, Wishlist & Auto-Resume:** Saves playback position automatically and lets you bookmark videos for later.
 
@@ -30,10 +32,11 @@ LiveDub translates and dubs non-English YouTube videos into English in real time
    cp .env.example .env
    nano .env
    ```
-   Fill in your Gemini API key (and optionally set a `DUB_AUTH_TOKEN` to protect your server):
+   Fill in one or more Gemini API keys (comma-separated for automatic quota rotation) and optionally set a `DUB_AUTH_TOKEN` to protect your server:
    ```env
-   GEMINI_API_KEY=your_gemini_api_key_here
+   GEMINI_API_KEY=your_gemini_api_key_1,your_gemini_api_key_2
    GEMINI_TRANSLATE_MODEL=gemini-3.5-flash-lite
+   GEMINI_FALLBACK_MODEL=gemini-3.6-flash
    DUB_AUTH_TOKEN=
    HOST=0.0.0.0
    PORT=7878
@@ -63,7 +66,7 @@ LiveDub translates and dubs non-English YouTube videos into English in real time
    - **Local Wi-Fi:** Open port `7878` in your firewall and connect using `http://<YOUR_SERVER_IP>:7878`.
    - **Public / Mobile Data (Recommended):** Put Nginx, Caddy, or Cloudflare Tunnel in front of `http://127.0.0.1:7878` with HTTPS (e.g. `https://dub.yourdomain.com`).
 
-> **Optional — Local Ollama Fallback:** If Gemini hits rate limits, you can pass `-e OLLAMA_URL=http://127.0.0.1:11434/api/chat -e OLLAMA_MODEL=qwen2.5:1.5b` to `docker run`.
+> **Optional — Local Ollama Fallback:** If all Gemini keys hit rate limits, LiveDub can fall back to a local Ollama model such as `translategemma:4b`. Pass `-e OLLAMA_URL=http://127.0.0.1:11434/api/chat -e OLLAMA_MODEL=translategemma:4b` to `docker run` (or run `./start-livedub.sh`).
 
 <details>
 <summary>Alternative: Run without Docker (Python 3.11+ &amp; ffmpeg)</summary>
