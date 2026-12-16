@@ -77,6 +77,7 @@ class BubbleDubService : Service() {
     private var btnBubbleSizeM: TextView? = null
     private var btnBubbleSizeL: TextView? = null
     private var btnBubbleSizeXl: TextView? = null
+    private var boostButtons: List<Pair<Int, TextView>> = emptyList()
     private var drawerExpanded: Boolean = false
     private var availableTracks: List<SubtitleLanguage> = emptyList()
     private var selectedTrackCode: String? = null
@@ -251,6 +252,18 @@ class BubbleDubService : Service() {
 
         val mediaKey = "$metaTitle|$metaChannel|${metaDurSec.toLong()}"
         if (mediaKey != resolvedMediaKey && mediaKey != resolvingMediaKey) {
+            if (currentVideoId.isNotBlank() && resolvedMediaKey.isNotBlank()) {
+                // Stop previous video immediately so old dubbing/subtitles never play over the new video
+                dubEngine.stop()
+                handleAudioFocusDuck(false)
+                updateBubbleCaption("")
+                lastCaptionText = ""
+                currentVideoId = ""
+                currentVideoUrl = ""
+                selectedTrackCode = null
+                availableTracks = emptyList()
+                layoutBubbleTrackSection?.post { layoutBubbleTrackSection?.visibility = View.GONE }
+            }
             if (YOUTUBE_ID_REGEX.matches(mediaId)) {
                 resolvedMediaKey = mediaKey
                 if (mediaId != currentVideoId) {
@@ -371,6 +384,7 @@ class BubbleDubService : Service() {
             onDuckStateChanged = { duck -> handleAudioFocusDuck(duck) }
         ).apply {
             dubVolume = historyManager.getDubPercent() / 100f
+            boostGainMb = historyManager.getBubbleBoostDb() * 100
             dubVoiceEnabled = true
         }
 
@@ -495,6 +509,15 @@ class BubbleDubService : Service() {
         btnBubbleSizeM = dOverlay.findViewById(R.id.btnBubbleSizeM)
         btnBubbleSizeL = dOverlay.findViewById(R.id.btnBubbleSizeL)
         btnBubbleSizeXl = dOverlay.findViewById(R.id.btnBubbleSizeXl)
+        boostButtons = listOf(
+            0 to dOverlay.findViewById(R.id.btnBubbleBoost0),
+            2 to dOverlay.findViewById(R.id.btnBubbleBoost2),
+            4 to dOverlay.findViewById(R.id.btnBubbleBoost4),
+            6 to dOverlay.findViewById(R.id.btnBubbleBoost6),
+            8 to dOverlay.findViewById(R.id.btnBubbleBoost8),
+            10 to dOverlay.findViewById(R.id.btnBubbleBoost10),
+            12 to dOverlay.findViewById(R.id.btnBubbleBoost12)
+        )
 
         tvBubbleStatus = view.findViewById(R.id.tvBubbleStatus)
         btnBubbleStart = view.findViewById(R.id.btnBubbleStart)
@@ -597,6 +620,9 @@ class BubbleDubService : Service() {
         btnBubbleSizeM?.setOnClickListener { setBubbleFontSize(15f) }
         btnBubbleSizeL?.setOnClickListener { setBubbleFontSize(18f) }
         btnBubbleSizeXl?.setOnClickListener { setBubbleFontSize(21f) }
+        for ((db, btn) in boostButtons) {
+            btn.setOnClickListener { setBubbleBoostDb(db) }
+        }
         btnStop.setOnClickListener { stopBubble() }
 
         val r = 12f * resources.displayMetrics.density
@@ -717,10 +743,11 @@ class BubbleDubService : Service() {
         val capView = LayoutInflater.from(this).inflate(R.layout.bubble_caption_overlay, null)
         val capText = capView.findViewById<TextView>(R.id.tvBubbleCaption)
         capText.textSize = historyManager.getSubtitleSizeSp()
+        applyCaptionMaxWidth(capText)
         tvBubbleCaption = capText
 
         val cParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            computeCaptionMaxWidth(),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -729,6 +756,11 @@ class BubbleDubService : Service() {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
             y = defaultCaptionY()
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         var capInitX = 0
@@ -757,6 +789,19 @@ class BubbleDubService : Service() {
         wm.addView(capView, cParams)
         captionOverlayView = capView
         captionParams = cParams
+    }
+
+    private fun computeCaptionMaxWidth(): Int {
+        val (realW, _) = getRealScreenSize()
+        val dp = resources.displayMetrics.density
+        val sideMargin = (32 * dp).toInt()
+        return (realW - sideMargin).coerceAtLeast((240 * dp).toInt())
+    }
+
+    private fun applyCaptionMaxWidth(capText: TextView) {
+        val targetW = computeCaptionMaxWidth()
+        capText.maxWidth = targetW
+        captionParams?.width = targetW
     }
 
     private fun defaultCaptionY(): Int {
@@ -882,6 +927,23 @@ class BubbleDubService : Service() {
                 makePillBg(0x1AFFFFFF, 0x2EFFFFFF, r)
             }
         }
+
+        val curBoostDb = historyManager.getBubbleBoostDb()
+        for ((db, btn) in boostButtons) {
+            val active = db == curBoostDb
+            btn.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#94A3B8"))
+            btn.background = if (active) {
+                makeGradPillBg(0x4406B6D4, 0x44EC4899, 0xCC38BDF8.toInt(), r)
+            } else {
+                makePillBg(0x1AFFFFFF, 0x2EFFFFFF, r)
+            }
+        }
+    }
+
+    private fun setBubbleBoostDb(db: Int) {
+        historyManager.saveBubbleBoostDb(db)
+        audioMixer.updateBoostGainMb(db * 100)
+        updateDrawerUi()
     }
 
     private fun setBubbleFontSize(sizeSp: Float) {
@@ -1131,6 +1193,7 @@ class BubbleDubService : Service() {
         }
         val capView = captionOverlayView ?: return
         val cParams = captionParams ?: return
+        tvBubbleCaption?.let { applyCaptionMaxWidth(it) }
         cParams.x = 0
         cParams.y = defaultCaptionY()
         try {
@@ -1152,11 +1215,26 @@ class BubbleDubService : Service() {
         val show = captionsEnabled && clean.isNotEmpty()
         val sizeSp = historyManager.getSubtitleSizeSp()
         tvBubbleCaption?.post {
-            tvBubbleCaption?.textSize = sizeSp
-            tvBubbleCaption?.text = if (show) clean else ""
+            val cap = tvBubbleCaption ?: return@post
+            val wasGone = cap.visibility != View.VISIBLE
+            val prevMaxW = cap.maxWidth
+            applyCaptionMaxWidth(cap)
+            cap.textSize = sizeSp
+            cap.text = if (show) clean else ""
             val vis = if (show) View.VISIBLE else View.GONE
-            tvBubbleCaption?.visibility = vis
+            cap.visibility = vis
             captionOverlayView?.visibility = vis
+            if (show && (wasGone || cap.maxWidth != prevMaxW)) {
+                cap.requestLayout()
+                val capView = captionOverlayView
+                val cParams = captionParams
+                if (capView != null && cParams != null) {
+                    try {
+                        windowManager?.updateViewLayout(capView, cParams)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
         }
     }
 
@@ -1183,7 +1261,7 @@ class BubbleDubService : Service() {
             if (!isRunning || !dubRequested) {
                 duckFocusRequest?.let { mgr.abandonAudioFocusRequest(it) }
             } else {
-                handler.postDelayed(abandonDuckRunnable, 550L)
+                handler.postDelayed(abandonDuckRunnable, 1500L)
             }
         }
     }
@@ -1234,6 +1312,7 @@ class BubbleDubService : Service() {
         btnBubbleSizeM = null
         btnBubbleSizeL = null
         btnBubbleSizeXl = null
+        boostButtons = emptyList()
         drawerExpanded = false
     }
 

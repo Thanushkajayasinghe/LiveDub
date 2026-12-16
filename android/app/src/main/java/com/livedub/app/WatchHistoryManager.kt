@@ -193,6 +193,14 @@ class WatchHistoryManager(context: Context) {
         return prefs.getFloat(KEY_SUB_SIZE, 15f)
     }
 
+    fun saveBubbleBoostDb(db: Int) {
+        prefs.edit().putInt(KEY_BUBBLE_BOOST_DB, db.coerceIn(0, 12)).apply()
+    }
+
+    fun getBubbleBoostDb(): Int {
+        return prefs.getInt(KEY_BUBBLE_BOOST_DB, 8)
+    }
+
     fun saveTargetLang(lang: String) {
         val norm = if (lang.trim().lowercase().startsWith("si")) "si" else "en"
         prefs.edit().putString(KEY_TARGET_LANG, norm).apply()
@@ -229,6 +237,7 @@ class WatchHistoryManager(context: Context) {
         private const val KEY_DUB_PERCENT = "dub_percent"
         private const val KEY_SYNC_OFFSET = "sync_offset_sec"
         private const val KEY_SUB_SIZE = "subtitle_size_sp"
+        private const val KEY_BUBBLE_BOOST_DB = "bubble_boost_db"
         private const val KEY_TARGET_LANG = "target_lang"
         private const val DEFAULT_VOICE = "en-US-AndrewNeural"
         private const val MAX_HISTORY = 30

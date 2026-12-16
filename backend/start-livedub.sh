@@ -16,7 +16,7 @@ docker run -d \
   --env-file "${APP_DIR}/.env" \
   -e PORT=7878 \
   -e OLLAMA_URL=http://127.0.0.1:11434/api/chat \
-  -e OLLAMA_MODEL=qwen2.5:1.5b \
+  -e OLLAMA_MODEL=translategemma:4b \
   -v "${CACHE_DIR}:/tmp/livedub_cache" \
   --restart unless-stopped \
   livedub

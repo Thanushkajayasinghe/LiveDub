@@ -4,7 +4,7 @@ LiveDub Caption-Synced Dubbing Backend
 - Pre-fetches YouTube captions (any language -> English) via youtube-transcript-api
 - Falls back to yt-dlp + ffmpeg 120s audio chunking + Gemini transcription when a video has zero captions
 - Translates in rolling batches with Gemini and pre-renders Male/Female speech via edge-tts
-- Auto-cleans cached MP3 folders older than CACHE_MAX_AGE_DAYS (default 7 days)
+- Auto-cleans cached MP3 folders older than CACHE_MAX_AGE_DAYS (default 4 days)
 """
 
 import asyncio
@@ -40,13 +40,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger("livedub")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_API_KEYS: List[str] = [
+    k.strip()
+    for k in (os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY", "")).split(",")
+    if k.strip()
+]
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 GEMINI_TRANSLATE_MODEL = os.getenv("GEMINI_TRANSLATE_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash")
+GEMINI_MODELS: List[str] = [
+    m.strip()
+    for m in dict.fromkeys([GEMINI_TRANSLATE_MODEL, GEMINI_FALLBACK_MODEL])
+    if m and m.strip()
+]
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://172.17.0.1:11434/api/chat")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "medgemma:4b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "translategemma:4b")
 DUB_AUTH_TOKEN = os.getenv("DUB_AUTH_TOKEN", "")
 CACHE_DIR = Path(os.getenv("LIVEDUB_CACHE_DIR", "/tmp/livedub_cache"))
-CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "7"))
+CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "4"))
 
 BATCH_SIZE = 40
 TTS_WAVE_SIZE = 10
@@ -57,7 +68,8 @@ MAX_LOOKAHEAD_CUES = 100
 AUDIO_CHUNK_SECONDS = 30.0
 INITIAL_AUDIO_CHUNK_SECONDS = 30.0
 
-GEMINI_COOLDOWN_UNTIL = 0.0
+_GEMINI_KEY_COOLDOWNS: Dict[tuple, float] = {}
+_GEMINI_CLIENTS: Dict[str, genai.Client] = {}
 TTS_SEMAPHORE = asyncio.Semaphore(4)
 
 MALE_POOL = [
@@ -286,7 +298,7 @@ def _extract_audio_slice_mp3(stream_url: str, start_sec: float, duration_sec: fl
 async def transcribe_audio_chunk_with_gemini(
     session: VideoSession, start_sec: float, duration_sec: float = AUDIO_CHUNK_SECONDS
 ) -> int:
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEYS:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
     if not session.audio_stream_url:
@@ -307,7 +319,6 @@ async def transcribe_audio_chunk_with_gemini(
     audio_bytes = slice_path.read_bytes()
     slice_path.unlink(missing_ok=True)
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
     target_desc = _spoken_target_instruction(session.target_lang)
     out_key = "si" if session.target_lang == "si" else "en"
     prompt = (
@@ -320,9 +331,9 @@ async def transcribe_audio_chunk_with_gemini(
         "If there is no speech (only music/silence), return []."
     )
 
-    def _call():
+    def _call(client, model_name):
         return client.models.generate_content(
-            model=GEMINI_TRANSLATE_MODEL,
+            model=model_name,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3"),
                 prompt,
@@ -609,24 +620,79 @@ def compute_window_end_index(cues: List[CueItem], focus_idx: int) -> int:
     return idx
 
 
+def _gemini_in_cooldown() -> bool:
+    if not GEMINI_API_KEYS or not GEMINI_MODELS:
+        return True
+    now = time.time()
+    return all(
+        _GEMINI_KEY_COOLDOWNS.get((k, m), 0.0) > now
+        for m in GEMINI_MODELS
+        for k in GEMINI_API_KEYS
+    )
+
+
+def _get_gemini_client(api_key: str) -> genai.Client:
+    client = _GEMINI_CLIENTS.get(api_key)
+    if client is None:
+        client = genai.Client(api_key=api_key)
+        _GEMINI_CLIENTS[api_key] = client
+    return client
+
+
 async def _call_gemini_with_retry(fn):
-    global GEMINI_COOLDOWN_UNTIL
-    if time.time() < GEMINI_COOLDOWN_UNTIL:
-        raise RuntimeError("Gemini quota cooldown active")
+    now = time.time()
+    pairs = [
+        (api_key, model_name)
+        for model_name in GEMINI_MODELS
+        for api_key in GEMINI_API_KEYS
+        if _GEMINI_KEY_COOLDOWNS.get((api_key, model_name), 0.0) <= now
+    ]
+    if not pairs:
+        raise RuntimeError("All Gemini API keys and models are in quota cooldown")
+
     last_exc = None
-    for attempt in range(3):
-        try:
-            return await asyncio.to_thread(fn)
-        except Exception as exc:
-            last_exc = exc
-            msg = str(exc)
-            if "RESOURCE_EXHAUSTED" in msg or "PerDay" in msg:
-                GEMINI_COOLDOWN_UNTIL = time.time() + 600
+    skip_model_503 = set()
+    for api_key, model_name in pairs:
+        if model_name in skip_model_503:
+            continue
+        client = _get_gemini_client(api_key)
+        for attempt in range(3):
+            try:
+                return await asyncio.to_thread(fn, client, model_name)
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if "RESOURCE_EXHAUSTED" in msg or "PerDay" in msg or "PERMISSION_DENIED" in msg or "403" in msg:
+                    _GEMINI_KEY_COOLDOWNS[(api_key, model_name)] = time.time() + 600
+                    logger.warning(
+                        "Gemini (%s, key ...%s) quota/permission error, trying next: %s",
+                        model_name,
+                        api_key[-6:],
+                        msg[:120],
+                    )
+                    break
+                if "429" in msg:
+                    if attempt < 1:
+                        await asyncio.sleep(1.5)
+                        continue
+                    _GEMINI_KEY_COOLDOWNS[(api_key, model_name)] = time.time() + 65
+                    logger.warning(
+                        "Gemini (%s, key ...%s) rate-limited (429), trying next",
+                        model_name,
+                        api_key[-6:],
+                    )
+                    break
+                if "503" in msg or "UNAVAILABLE" in msg:
+                    if attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    logger.warning(
+                        "Gemini model %s unavailable (503), trying fallback model",
+                        model_name,
+                    )
+                    skip_model_503.add(model_name)
+                    break
                 raise
-            if attempt < 2 and ("503" in msg or "UNAVAILABLE" in msg or "429" in msg):
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-            raise
     raise last_exc
 
 
@@ -647,6 +713,7 @@ def _ollama_translate_list(texts: List[str], target_lang: str = "en") -> List[st
     payload = {
         "model": OLLAMA_MODEL,
         "stream": False,
+        "think": False,
         "format": "json",
         "messages": [
             {
@@ -671,6 +738,8 @@ def _ollama_translate_list(texts: List[str], target_lang: str = "en") -> List[st
     content = (data.get("message", {}).get("content", "") or "{}").strip()
     parsed = json.loads(content)
     en_list = parsed.get("en", [])
+    while isinstance(en_list, list) and len(en_list) == 1 and isinstance(en_list[0], list):
+        en_list = en_list[0]
     if not isinstance(en_list, list) or not en_list:
         raise RuntimeError("Ollama returned empty 'en' array")
     cleaned = []
@@ -680,6 +749,22 @@ def _ollama_translate_list(texts: List[str], target_lang: str = "en") -> List[st
         val = re.sub(r"^(?:\[\d+\]\s*|(?:\d+[,\s]*)+[.):\-]+\s*)", "", val).strip()
         cleaned.append(val or orig)
     return cleaned
+
+
+def _try_ollama_chunk(chunk: List[str], target_lang: str) -> List[str]:
+    out = []
+    for sub_start in range(0, len(chunk), 5):
+        sub_chunk = chunk[sub_start:sub_start + 5]
+        out.extend(_ollama_translate_list(sub_chunk, target_lang))
+    return out
+
+
+def _try_google_translate_chunk(joined: str, target_lang: str) -> str:
+    try:
+        return _gtx_translate(joined, target_lang)
+    except Exception as exc:
+        logger.warning("gtx fallback error (%s), trying GoogleTranslator", exc)
+        return GoogleTranslator(source="auto", target=target_lang).translate(joined) or ""
 
 
 def _fallback_translate_sync(texts: List[str], target_lang: str = "en") -> List[str]:
@@ -692,29 +777,42 @@ def _fallback_translate_sync(texts: List[str], target_lang: str = "en") -> List[
         joined = "\n".join(chunk)
         translated = ""
         used_ollama = False
-        try:
-            translated = _gtx_translate(joined, target_lang)
-        except Exception as exc:
-            logger.warning("gtx fallback error (%s), trying GoogleTranslator", exc)
+
+        if target_lang != "si":
+            # Prefer local translategemma:4b for English (more natural drama phrasing)
             try:
-                translated = GoogleTranslator(source="auto", target=target_lang).translate(joined) or ""
-            except Exception as exc2:
-                logger.warning("GoogleTranslator fallback error (%s), trying Ollama (%s)", exc2, OLLAMA_MODEL)
+                ollama_res = _try_ollama_chunk(chunk, target_lang)
+                for idx, val in enumerate(ollama_res):
+                    results[start + idx] = val
+                any_translated = True
+                used_ollama = True
+            except Exception as exc:
+                logger.warning("Ollama (%s) fallback error (%s), trying Google Translate", OLLAMA_MODEL, exc)
                 try:
-                    ollama_res = _ollama_translate_list(chunk, target_lang)
+                    translated = _try_google_translate_chunk(joined, target_lang)
+                except Exception as exc2:
+                    logger.warning("Google Translate fallback error: %s", exc2)
+        else:
+            # Prefer Google Translate for Sinhala, with Ollama as last resort
+            try:
+                translated = _try_google_translate_chunk(joined, target_lang)
+            except Exception as exc:
+                logger.warning("Google Translate fallback error (%s), trying Ollama (%s)", exc, OLLAMA_MODEL)
+                try:
+                    ollama_res = _try_ollama_chunk(chunk, target_lang)
                     for idx, val in enumerate(ollama_res):
                         results[start + idx] = val
                     any_translated = True
                     used_ollama = True
-                except Exception as exc3:
-                    logger.warning("Ollama fallback error: %s", exc3)
+                except Exception as exc2:
+                    logger.warning("Ollama fallback error: %s", exc2)
 
         if not used_ollama and translated:
             plain_lines = [ln.strip() for ln in translated.splitlines() if ln.strip()]
             for idx in range(min(len(chunk), len(plain_lines))):
                 results[start + idx] = plain_lines[idx]
                 any_translated = True
-        if start + 10 < len(texts):
+        if not used_ollama and start + 10 < len(texts):
             time.sleep(0.35)
 
     if not any_translated:
@@ -740,10 +838,9 @@ def _parse_gemini_json_list(raw_text: str) -> list:
 async def translate_batch_with_gemini(
     cues_batch: List[CueItem], source_language: str, target_lang: str = "en"
 ) -> List[str]:
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEYS:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
     payload = [
         {
             "i": c.index,
@@ -763,9 +860,9 @@ async def translate_batch_with_gemini(
         f"Lines:\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
-    def _call():
+    def _call(client, model_name):
         return client.models.generate_content(
-            model=GEMINI_TRANSLATE_MODEL,
+            model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -850,7 +947,7 @@ def _assign_voice_for_speaker(
 async def analyze_and_translate_with_audio(
     session: VideoSession, cues_batch: List[CueItem]
 ):
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEYS:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
     chunk_start = max(0.0, cues_batch[0].start - 0.5)
@@ -900,11 +997,9 @@ async def analyze_and_translate_with_audio(
         f"Lines:\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
-
-    def _call():
+    def _call(client, model_name):
         return client.models.generate_content(
-            model=GEMINI_TRANSLATE_MODEL,
+            model=model_name,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3"),
                 prompt,
@@ -1052,7 +1147,7 @@ async def rolling_worker(session: VideoSession):
                 try:
                     batch_n = 20 if voice == "auto" else TTS_WAVE_SIZE
                     if voice != "auto":
-                        translate_span = TTS_WAVE_SIZE if time.time() < GEMINI_COOLDOWN_UNTIL else BATCH_SIZE
+                        translate_span = TTS_WAVE_SIZE if _gemini_in_cooldown() else BATCH_SIZE
                         untranslated = [
                             c for c in session.cues[next_start:min(next_start + translate_span, len(session.cues))]
                             if c.english_text is None
@@ -1156,6 +1251,19 @@ def _parse_duration_text(text: str) -> float:
     return total
 
 
+def _walk_video_renderers(node, out: list):
+    if isinstance(node, dict):
+        vr = node.get("videoRenderer")
+        if isinstance(vr, dict) and vr.get("videoId"):
+            out.append(vr)
+            return
+        for v in node.values():
+            _walk_video_renderers(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_video_renderers(item, out)
+
+
 def _search_youtube_html(query: str, duration: float) -> Optional[dict]:
     url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
     req = urllib.request.Request(
@@ -1168,34 +1276,43 @@ def _search_youtube_html(query: str, duration: float) -> Optional[dict]:
     with urllib.request.urlopen(req, timeout=10) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
 
-    matches = re.findall(
-        r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".{0,1800}?"lengthText":\{[^}]*"simpleText":"([0-9:]+)"',
-        html,
-        flags=re.DOTALL,
-    )
-    if not matches:
-        # Fallback without lengthText (e.g. live or shorts)
-        vid_only = re.findall(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html)
-        if not vid_only:
-            return None
-        return {"video_id": vid_only[0], "title": query}
+    m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});</script>", html, flags=re.DOTALL)
+    renderers = []
+    if m:
+        try:
+            _walk_video_renderers(json.loads(m.group(1)), renderers)
+        except Exception:
+            renderers = []
 
-    best = None
-    best_score = float("inf")
-    seen = set()
-    for idx, (vid, len_txt) in enumerate(matches[:8]):
-        if vid in seen:
-            continue
-        seen.add(vid)
-        edur = _parse_duration_text(len_txt)
-        if duration > 0 and edur > 0:
-            score = abs(edur - duration) + idx * 0.5
-        else:
-            score = float(idx)
-        if score < best_score:
-            best_score = score
-            best = {"video_id": vid, "title": query}
-    return best
+    if renderers:
+        best = None
+        best_score = float("inf")
+        seen = set()
+        for idx, vr in enumerate(renderers[:10]):
+            vid = str(vr.get("videoId", "")).strip()
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            len_txt = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
+            edur = _parse_duration_text(len_txt) if len_txt else 0.0
+            runs = ((vr.get("title") or {}).get("runs") or [])
+            vtitle = "".join(str(r.get("text", "")) for r in runs).strip() or query
+            if duration > 0 and edur > 0:
+                score = abs(edur - duration) + idx * 0.5
+            elif duration > 0 and edur == 0:
+                score = 10000.0 + idx
+            else:
+                score = float(idx)
+            if score < best_score:
+                best_score = score
+                best = {"video_id": vid, "title": vtitle}
+        if best:
+            return best
+
+    vid_only = re.findall(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html)
+    if not vid_only:
+        return None
+    return {"video_id": vid_only[0], "title": query}
 
 
 def _search_youtube_ytdlp(query: str, duration: float) -> Optional[dict]:

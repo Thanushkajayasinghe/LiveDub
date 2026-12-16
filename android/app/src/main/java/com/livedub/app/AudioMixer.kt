@@ -2,6 +2,7 @@ package com.livedub.app
 
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Handler
 import android.os.Looper
 import java.io.File
@@ -17,6 +18,7 @@ class AudioMixer(
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var mediaPlayer: MediaPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var nextMediaPlayer: MediaPlayer? = null
     private var nextPreparedFile: File? = null
     private var isNextPreparedReady: Boolean = false
@@ -25,6 +27,7 @@ class AudioMixer(
 
     @Volatile var duckFraction: Float = 0.15f
     @Volatile var dubVolume: Float = 1.0f
+    @Volatile var boostGainMb: Int = 800
     @Volatile var dubVoiceEnabled: Boolean = true
     private var currentVideoVol: Float = 1.0f
     private var isDucked: Boolean = false
@@ -42,6 +45,16 @@ class AudioMixer(
         duckFraction = fraction.coerceIn(0f, 1f)
         if (isDucked) {
             fadeOriginalTo(duckFraction)
+        }
+    }
+
+    fun updateBoostGainMb(gainMb: Int) {
+        boostGainMb = gainMb.coerceIn(0, 1200)
+        mediaPlayer?.let { mp ->
+            try {
+                applyLoudnessBoost(mp)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -181,6 +194,7 @@ class AudioMixer(
         }
         try {
             player.setVolume(dubVolume, dubVolume)
+            applyLoudnessBoost(player)
             val clipSec = (player.duration / 1000.0).coerceAtLeast(0.3)
             val effectiveWindow = (maxWindowSec / videoPlaybackRate.coerceAtLeast(0.5f))
                 .coerceAtLeast(0.5)
@@ -249,8 +263,29 @@ class AudioMixer(
         }
     }
 
+    private fun applyLoudnessBoost(player: MediaPlayer) {
+        releaseLoudnessEnhancer()
+        if (dubVolume < 0.8f || boostGainMb <= 0) return
+        try {
+            loudnessEnhancer = LoudnessEnhancer(player.audioSessionId).apply {
+                setTargetGain(boostGainMb)
+                enabled = true
+            }
+        } catch (_: Exception) {
+            releaseLoudnessEnhancer()
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        loudnessEnhancer?.let { le ->
+            try { le.release() } catch (_: Exception) {}
+        }
+        loudnessEnhancer = null
+    }
+
     fun stopClip() {
         playSessionId++
+        releaseLoudnessEnhancer()
         mediaPlayer?.let { mp ->
             try {
                 if (mp.isPlaying) mp.stop()
