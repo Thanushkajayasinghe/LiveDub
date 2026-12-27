@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -77,6 +78,7 @@ class BubbleDubService : Service() {
     private var btnBubbleSizeM: TextView? = null
     private var btnBubbleSizeL: TextView? = null
     private var btnBubbleSizeXl: TextView? = null
+    private var btnBubblePasteUrl: TextView? = null
     private var boostButtons: List<Pair<Int, TextView>> = emptyList()
     private var drawerExpanded: Boolean = false
     private var availableTracks: List<SubtitleLanguage> = emptyList()
@@ -509,6 +511,7 @@ class BubbleDubService : Service() {
         btnBubbleSizeM = dOverlay.findViewById(R.id.btnBubbleSizeM)
         btnBubbleSizeL = dOverlay.findViewById(R.id.btnBubbleSizeL)
         btnBubbleSizeXl = dOverlay.findViewById(R.id.btnBubbleSizeXl)
+        btnBubblePasteUrl = dOverlay.findViewById(R.id.btnBubblePasteUrl)
         boostButtons = listOf(
             0 to dOverlay.findViewById(R.id.btnBubbleBoost0),
             2 to dOverlay.findViewById(R.id.btnBubbleBoost2),
@@ -623,6 +626,7 @@ class BubbleDubService : Service() {
         for ((db, btn) in boostButtons) {
             btn.setOnClickListener { setBubbleBoostDb(db) }
         }
+        btnBubblePasteUrl?.setOnClickListener { pasteUrlFromClipboard() }
         btnStop.setOnClickListener { stopBubble() }
 
         val r = 12f * resources.displayMetrics.density
@@ -938,6 +942,41 @@ class BubbleDubService : Service() {
                 makePillBg(0x1AFFFFFF, 0x2EFFFFFF, r)
             }
         }
+        btnBubblePasteUrl?.background = makeGradPillBg(0x4406B6D4, 0x44EC4899, 0xCC38BDF8.toInt(), r)
+    }
+
+    private fun pasteUrlFromClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val raw = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+        val vid = WatchHistoryManager.extractVideoId(raw)
+        if (vid.isNullOrBlank()) {
+            tvBubbleStatus?.post { tvBubbleStatus?.text = "No YT URL" }
+            android.widget.Toast.makeText(this, "No valid YouTube URL in clipboard", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val meta = activeController?.metadata
+        if (meta != null) {
+            val metaTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
+            val metaChannel = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim().orEmpty()
+                .ifBlank { meta.getString(MediaMetadata.METADATA_KEY_AUTHOR)?.trim().orEmpty() }
+            val metaDurSec = (meta.getLong(MediaMetadata.METADATA_KEY_DURATION) / 1000.0).coerceAtLeast(0.0)
+            resolvedMediaKey = "$metaTitle|$metaChannel|${metaDurSec.toLong()}"
+            resolvingMediaKey = ""
+        }
+        val posSec = computePositionSec(activeController?.playbackState ?: lastPlaybackState)
+        dubRequested = true
+        lastCaptionText = ""
+        updateBubbleCaption("")
+        tvBubbleStatus?.post { tvBubbleStatus?.text = "Loading..." }
+        startOrSwitchVideo(vid, posSec)
+        android.widget.Toast.makeText(this, "Switched to pasted video!", android.widget.Toast.LENGTH_SHORT).show()
+        updateStartButtonUi()
+        if (drawerExpanded) {
+            drawerExpanded = false
+            drawerOverlayView?.visibility = View.GONE
+            updateMoreButtonUi()
+            updateDrawerUi()
+        }
     }
 
     private fun setBubbleBoostDb(db: Int) {
@@ -995,9 +1034,9 @@ class BubbleDubService : Service() {
         val curId = historyManager.getSelectedVoice()
         val isSi = historyManager.getTargetLang() == "si"
         val voices = if (isSi) {
-            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id.startsWith("si-") }
+            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id == "auto_pair" || it.id.startsWith("si-") }
         } else {
-            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id.startsWith("en-") }
+            DubSyncEngine.DEFAULT_VOICES.filter { it.id == "auto" || it.id == "auto_pair" || it.id.startsWith("en-") }
         }
         for ((idx, voice) in voices.withIndex()) {
             val active = voice.id == curId
@@ -1312,6 +1351,7 @@ class BubbleDubService : Service() {
         btnBubbleSizeM = null
         btnBubbleSizeL = null
         btnBubbleSizeXl = null
+        btnBubblePasteUrl = null
         boostButtons = emptyList()
         drawerExpanded = false
     }

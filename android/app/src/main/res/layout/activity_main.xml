@@ -33,13 +33,25 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:background="@android:color/transparent"
-                android:hint="Paste YouTube URL..."
+                android:hint="Paste video URL..."
                 android:imeOptions="actionGo"
                 android:inputType="textUri"
                 android:maxLines="1"
                 android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_secondary"
                 android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btnClearUrl"
+                android:layout_width="28dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="2dp"
+                android:gravity="center"
+                android:text="✕"
+                android:textColor="#94A3B8"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnPaste"
@@ -194,8 +206,10 @@
             android:id="@+id/emptyState"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@android:color/transparent"
-            android:fillViewport="true">
+            android:background="#090B14"
+            android:clickable="true"
+            android:fillViewport="true"
+            android:focusable="true">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -250,6 +264,60 @@
                         app:cornerRadius="22dp"
                         app:strokeColor="#4D8B5CF6"
                         app:strokeWidth="1dp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="Supported sites"
+                        android:textColor="#94A3B8"
+                        android:textSize="11sp" />
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btnSiteYouTube"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_glass_pill"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="YouTube"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnSiteBilibili"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_glass_pill"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="Bilibili"
+                            android:textColor="#38BDF8"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnSiteIgniteDrama"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:background="@drawable/bg_glass_pill"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="IgniteDrama"
+                            android:textColor="#F472B6"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <TextView
@@ -296,7 +364,7 @@
             android:id="@+id/historyPage"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@drawable/bg_glass_page"
+            android:background="#090B14"
             android:clickable="true"
             android:elevation="8dp"
             android:focusable="true"
@@ -358,7 +426,7 @@
             android:id="@+id/settingsPage"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@drawable/bg_glass_page"
+            android:background="#090B14"
             android:clickable="true"
             android:elevation="8dp"
             android:fillViewport="true"
@@ -533,7 +601,7 @@
             android:id="@+id/wishlistPage"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@drawable/bg_glass_page"
+            android:background="#090B14"
             android:clickable="true"
             android:elevation="8dp"
             android:focusable="true"

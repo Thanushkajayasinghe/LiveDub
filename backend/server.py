@@ -58,6 +58,7 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "translategemma:4b")
 DUB_AUTH_TOKEN = os.getenv("DUB_AUTH_TOKEN", "")
 CACHE_DIR = Path(os.getenv("LIVEDUB_CACHE_DIR", "/tmp/livedub_cache"))
 CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "4"))
+YTDLP_COOKIES_FILE = os.getenv("YTDLP_COOKIES_FILE", "")
 
 BATCH_SIZE = 40
 TTS_WAVE_SIZE = 10
@@ -80,6 +81,7 @@ MALE_POOL = [
 ]
 FEMALE_POOL = [
     "en-US-AvaNeural",
+    "en-US-AriaNeural",
     "en-US-EmmaNeural",
     "en-US-JennyNeural",
     "en-GB-SoniaNeural",
@@ -87,11 +89,13 @@ FEMALE_POOL = [
 
 VOICES = [
     {"id": "auto", "name": "Auto Multi-Voice (Male/Female + Emotion)", "gender": "Auto"},
+    {"id": "auto_pair", "name": "Andrew & Ava (All Male/Female)", "gender": "Auto"},
     {"id": "en-US-AndrewNeural", "name": "Andrew (US Male)", "gender": "Male"},
     {"id": "en-US-BrianNeural", "name": "Brian (US Male)", "gender": "Male"},
     {"id": "en-US-GuyNeural", "name": "Guy (US Male)", "gender": "Male"},
     {"id": "en-GB-RyanNeural", "name": "Ryan (UK Male)", "gender": "Male"},
     {"id": "en-US-AvaNeural", "name": "Ava (US Female)", "gender": "Female"},
+    {"id": "en-US-AriaNeural", "name": "Aria (US Female)", "gender": "Female"},
     {"id": "en-US-EmmaNeural", "name": "Emma (US Female)", "gender": "Female"},
     {"id": "en-US-JennyNeural", "name": "Jenny (US Female)", "gender": "Female"},
     {"id": "en-GB-SoniaNeural", "name": "Sonia (UK Female)", "gender": "Female"},
@@ -111,7 +115,7 @@ def _voice_cache_key(voice: str, target_lang: str) -> str:
 
 
 def _resolve_tts_voice(voice: str, target_lang: str) -> str:
-    if target_lang == "si" and voice != "auto" and not voice.startswith("si-"):
+    if target_lang == "si" and voice not in ("auto", "auto_pair") and not voice.startswith("si-"):
         return "si-LK-ThiliniNeural" if voice in FEMALE_VOICE_IDS else "si-LK-SameeraNeural"
     return voice
 
@@ -154,11 +158,15 @@ def _clean_censored_text(text: str) -> str:
 def _has_sinhala(text: str) -> bool:
     return any("\u0d80" <= ch <= "\u0dff" for ch in text)
 
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af" for ch in text)
+
 EMOTION_PROSODY = {
-    "angry": ("+10%", "+5Hz", "+15%"),
-    "happy": ("+6%", "+8Hz", "+0%"),
-    "sad": ("-10%", "-8Hz", "-15%"),
-    "whisper": ("-8%", "+0Hz", "-40%"),
+    "angry": ("+14%", "+6Hz", "+20%"),
+    "happy": ("+10%", "+10Hz", "+5%"),
+    "sad": ("-12%", "-10Hz", "+0%"),
+    "whisper": ("-10%", "-4Hz", "-10%"),
     "neutral": ("+0%", "+0Hz", "+0%"),
 }
 
@@ -187,6 +195,7 @@ class VideoSession:
     target_voice: str = "en-US-AndrewNeural"
     focus_index: int = 0
     is_audio_fallback: bool = False
+    source_url: Optional[str] = None
     audio_stream_url: Optional[str] = None
     transcribed_until: float = 0.0
     transcribed_ranges: List[tuple] = field(default_factory=list)
@@ -214,7 +223,7 @@ def cleanup_old_cache_dirs():
     cutoff = time.time() - (CACHE_MAX_AGE_DAYS * 86400)
     removed = 0
     for child in CACHE_DIR.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name.startswith("_"):
             continue
         try:
             newest_mtime = child.stat().st_mtime
@@ -267,9 +276,30 @@ def _fetch_transcript_entries(transcript_obj) -> List[dict]:
     return entries
 
 
-def _get_ytdlp_audio_url(video_id: str) -> str:
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    cmd = ["yt-dlp", "-g", "-f", "bestaudio/best", "--no-playlist", url]
+def _ytdlp_cookie_args() -> List[str]:
+    if YTDLP_COOKIES_FILE and Path(YTDLP_COOKIES_FILE).is_file():
+        return ["--cookies", YTDLP_COOKIES_FILE]
+    return []
+
+
+def _normalize_source_url(source_url: Optional[str]) -> Optional[str]:
+    if not source_url:
+        return None
+    u = source_url.strip()
+    if "bilibili.com" in u.lower() or "b23.tv" in u.lower():
+        bv = re.search(r"(BV[0-9A-Za-z]{10})", u)
+        if bv:
+            p = re.search(r"[?&]p=(\d+)", u)
+            base = f"https://www.bilibili.com/video/{bv.group(1)}"
+            return f"{base}?p={p.group(1)}" if p else base
+    return u
+
+
+def _get_ytdlp_audio_url(video_id: str, source_url: Optional[str] = None) -> str:
+    clean_src = _normalize_source_url(source_url)
+    url = clean_src if clean_src else f"https://www.youtube.com/watch?v={video_id}"
+    fmt = "bestaudio[ext=m4a]/bestaudio/best" if clean_src else "bestaudio/best"
+    cmd = ["yt-dlp", *_ytdlp_cookie_args(), "-g", "-f", fmt, "--no-playlist", url]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if proc.returncode != 0 or not proc.stdout.strip():
         err = (proc.stderr or "yt-dlp failed").strip().splitlines()[-1]
@@ -277,22 +307,345 @@ def _get_ytdlp_audio_url(video_id: str) -> str:
     return proc.stdout.strip().splitlines()[0]
 
 
-def _extract_audio_slice_mp3(stream_url: str, start_sec: float, duration_sec: float, out_path: Path):
+def _parse_vtt_ts(ts: str) -> float:
+    ts = ts.strip().replace(",", ".")
+    parts = ts.split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+    except Exception:
+        pass
+    return 0.0
+
+
+def _parse_vtt_cues(raw_text: str) -> List[dict]:
+    entries: List[dict] = []
+    time_re = re.compile(
+        r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{2,3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{2,3}"
+    )
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if "-->" in line and time_re.search(line):
+            parts = line.split("-->")
+            start_s = _parse_vtt_ts(parts[0].strip().split()[0])
+            end_s = _parse_vtt_ts(parts[1].strip().split()[0])
+            i += 1
+            text_lines = []
+            while i < len(lines) and lines[i].strip():
+                cleaned = re.sub(r"<[^>]+>", "", lines[i].strip()).strip()
+                if cleaned:
+                    text_lines.append(cleaned)
+                i += 1
+            text = " ".join(text_lines).strip()
+            if text and (not entries or entries[-1]["text"] != text):
+                entries.append(
+                    {
+                        "start": start_s,
+                        "duration": max(end_s - start_s, 1.0),
+                        "text": text,
+                    }
+                )
+        else:
+            i += 1
+    return entries
+
+
+def _fetch_ytdlp_subtitles(source_url: str, work_dir: Path) -> Optional[tuple]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    for old in work_dir.glob("_sub*"):
+        old.unlink(missing_ok=True)
+    out_tpl = str(work_dir / "_sub.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        *_ytdlp_cookie_args(),
+        "--skip-download",
+        "--write-subs",
+        "--write-auto-subs",
+        "--sub-langs", "en,en-*,zh-Hans,zh-CN,zh,zh-Hant,zh-TW,ja,ko,all",
+        "--sub-format", "vtt/srt/best",
+        "--no-playlist",
+        "-o", out_tpl,
+        source_url,
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    sub_files = sorted(
+        list(work_dir.glob("_sub*.vtt")) + list(work_dir.glob("_sub*.srt"))
+    )
+    if not sub_files:
+        return None
+    # Prefer English or Chinese subtitle track if multiple were downloaded
+    chosen = sub_files[0]
+    for pref in (".en", ".zh-Hans", ".zh-CN", ".zh", ".ja", ".ko"):
+        match = next((f for f in sub_files if pref in f.name), None)
+        if match:
+            chosen = match
+            break
+    raw = chosen.read_text(encoding="utf-8", errors="ignore")
+    entries = _parse_vtt_cues(raw)
+    for f in sub_files:
+        f.unlink(missing_ok=True)
+    if not entries:
+        return None
+    parts = chosen.name.split(".")
+    lang_code = parts[1] if len(parts) >= 3 else "auto"
+    return (lang_code, entries)
+
+
+def load_external_url_cues(
+    video_id: str,
+    source_url: str,
+    preferred_lang: Optional[str] = None,
+    target_lang: str = "en",
+) -> VideoSession:
+    restored = load_session_from_disk(video_id, preferred_lang, target_lang)
+    if restored:
+        restored.source_url = source_url
+        return restored
+    work_dir = CACHE_DIR / video_id
+    sub_res = _fetch_ytdlp_subtitles(source_url, work_dir)
+    if sub_res:
+        lang_code, entries = sub_res
+        is_en_src = lang_code.lower().startswith("en")
+        cues = [
+            CueItem(
+                index=i,
+                start=float(e["start"]),
+                duration=float(e["duration"]),
+                source_text=e["text"],
+                english_text=e["text"] if (target_lang == "en" and is_en_src) else None,
+            )
+            for i, e in enumerate(entries)
+        ]
+        return VideoSession(
+            video_id=video_id,
+            language_code=lang_code,
+            language_name=f"Auto ({lang_code})",
+            available_languages=[{"code": lang_code, "name": lang_code, "generated": False}],
+            cues=cues,
+            target_lang=target_lang,
+            source_url=source_url,
+            is_audio_fallback=False,
+            next_cue_index=len(cues),
+        )
+    # Fallback: audio transcription via Gemini (works for Bilibili videos without soft CC)
+    stream_url = _get_ytdlp_audio_url(video_id, source_url)
+    return VideoSession(
+        video_id=video_id,
+        language_code="audio",
+        language_name="Audio AI",
+        available_languages=[{"code": "audio", "name": "Audio AI (Auto)", "generated": True}],
+        cues=[],
+        target_lang=target_lang,
+        source_url=source_url,
+        is_audio_fallback=True,
+        audio_stream_url=stream_url,
+        next_cue_index=0,
+    )
+
+
+def _extract_audio_slice_via_proxy(
+    stream_url: str,
+    start_sec: float,
+    duration_sec: float,
+    out_path: Path,
+    source_url: str,
+):
+    """Stream audio through a temporary 127.0.0.1 HTTP Range proxy using Python urllib.
+    Works for CDNs like Bilibili that return 206 to Python but 403 to ffmpeg's HTTP client."""
+    import http.server
+    import threading
+
+    low = source_url.lower()
+    referer = "https://www.bilibili.tv/" if "bilibili.tv" in low else (
+        "https://www.bilibili.com/" if ("bilibili.com" in low or "b23.tv" in low) else source_url
+    )
+    req_headers = {
+        "Referer": referer,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    }
+
+    class _RangeProxyHandler(http.server.BaseHTTPRequestHandler):
+        def _proxy(self, send_body: bool):
+            rng = self.headers.get("Range")
+            open_match = re.match(r"bytes=(\d+)-$", (rng or "").strip())
+            headers_sent = False
+            try:
+                if open_match:
+                    # Bilibili CDN rejects open-ended "bytes=N-" with 403; serve bounded 1 MB chunks
+                    pos = int(open_match.group(1))
+                    chunk_sz = 1048576
+                    total_len = None
+                    while True:
+                        hdrs = dict(req_headers)
+                        end_req = (total_len - 1) if total_len is not None else (pos + chunk_sz - 1)
+                        end_req = min(end_req, pos + chunk_sz - 1)
+                        hdrs["Range"] = f"bytes={pos}-{end_req}"
+                        req = urllib.request.Request(stream_url, headers=hdrs)
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            cr = resp.headers.get("Content-Range", "")
+                            if total_len is None and "/" in cr:
+                                tot_str = cr.rsplit("/", 1)[-1].strip()
+                                if tot_str.isdigit():
+                                    total_len = int(tot_str)
+                            if not headers_sent:
+                                self.send_response(206 if total_len else resp.status)
+                                ct = resp.headers.get("Content-Type")
+                                if ct:
+                                    self.send_header("Content-Type", ct)
+                                self.send_header("Accept-Ranges", "bytes")
+                                if total_len is not None:
+                                    self.send_header("Content-Range", f"bytes {pos}-{total_len - 1}/{total_len}")
+                                    self.send_header("Content-Length", str(total_len - pos))
+                                self.end_headers()
+                                headers_sent = True
+                                if not send_body:
+                                    return
+                            bytes_got = 0
+                            while True:
+                                data = resp.read(65536)
+                                if not data:
+                                    break
+                                self.wfile.write(data)
+                                bytes_got += len(data)
+                        pos += bytes_got
+                        if bytes_got == 0 or (total_len is not None and pos >= total_len):
+                            break
+                else:
+                    hdrs = dict(req_headers)
+                    if rng:
+                        hdrs["Range"] = rng
+                    req = urllib.request.Request(stream_url, headers=hdrs)
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        self.send_response(resp.status)
+                        for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                            val = resp.headers.get(h)
+                            if val:
+                                self.send_header(h, val)
+                        self.end_headers()
+                        headers_sent = True
+                        if send_body:
+                            while True:
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                logger.warning("Range proxy upstream error (headers_sent=%s, range=%r): %s", headers_sent, rng, exc)
+                if not headers_sent:
+                    try:
+                        self.send_error(502, str(exc))
+                    except Exception:
+                        pass
+
+        def do_GET(self):
+            self._proxy(send_body=True)
+
+        def do_HEAD(self):
+            self._proxy(send_body=False)
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeProxyHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{max(0.0, start_sec):.2f}",
+            "-t", f"{duration_sec:.2f}",
+            "-i", f"http://127.0.0.1:{port}/audio",
+            "-vn", "-ar", "16000", "-ac", "1", "-b:a", "24k",
+            str(out_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            err_tail = (proc.stderr or "").strip().splitlines()
+            last_err = err_tail[-1] if err_tail else "proxy ffmpeg failed"
+            raise RuntimeError(f"proxy ffmpeg failed: {last_err}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _extract_audio_slice_with_ytdlp(
+    source_url: str, start_sec: float, duration_sec: float, out_path: Path
+):
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_base = out_path.with_suffix(".dl")
+    for old in out_path.parent.glob(f"{tmp_base.name}*"):
+        old.unlink(missing_ok=True)
+    end_sec = max(0.0, start_sec) + duration_sec
+    cmd = [
+        "yt-dlp",
+        *_ytdlp_cookie_args(),
+        "--no-playlist",
+        "-f", "bestaudio/best",
+        "--download-sections", f"*{max(0.0, start_sec):.1f}-{end_sec:.1f}",
+        "-o", f"{tmp_base}.%(ext)s",
+        source_url,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    matches = sorted(out_path.parent.glob(f"{tmp_base.name}.*"))
+    if proc.returncode != 0 or not matches or matches[0].stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip().splitlines()
+        last_err = err_tail[-1] if err_tail else "yt-dlp download-sections failed"
+        raise RuntimeError(f"yt-dlp slice failed: {last_err}")
+    dl_file = matches[0]
+    conv = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(dl_file), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "24k", str(out_path)],
+        capture_output=True, text=True, timeout=60,
+    )
+    for old in matches:
+        old.unlink(missing_ok=True)
+    if conv.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError("ffmpeg convert failed after yt-dlp slice")
+
+
+def _extract_audio_slice_mp3(
+    stream_url: str,
+    start_sec: float,
+    duration_sec: float,
+    out_path: Path,
+    source_url: Optional[str] = None,
+):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header_args: List[str] = []
+    if source_url:
+        low = source_url.lower()
+        if "bilibili.com" in low or "bilibili.tv" in low or "b23.tv" in low:
+            # Bilibili CDN always rejects bare ffmpeg with 403; use bounded Range proxy directly
+            _extract_audio_slice_via_proxy(stream_url, start_sec, duration_sec, out_path, source_url)
+            return
     cmd = [
         "ffmpeg", "-y",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "2",
+        *header_args,
         "-ss", f"{max(0.0, start_sec):.2f}",
         "-t", f"{duration_sec:.2f}",
         "-i", stream_url,
         "-vn", "-ar", "16000", "-ac", "1", "-b:a", "24k",
         str(out_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        raise RuntimeError("ffmpeg audio extraction failed")
+        err_tail = (proc.stderr or "").strip().splitlines()
+        last_err = err_tail[-1] if err_tail else "unknown ffmpeg error"
+        if source_url:
+            logger.warning("ffmpeg slice failed (%s), retrying via local Range proxy", last_err)
+            _extract_audio_slice_via_proxy(stream_url, start_sec, duration_sec, out_path, source_url)
+            return
+        logger.warning("ffmpeg audio extraction failed for %s: %s", source_url or stream_url[:60], last_err)
+        raise RuntimeError(f"ffmpeg audio extraction failed: {last_err}")
 
 
 async def transcribe_audio_chunk_with_gemini(
@@ -301,23 +654,9 @@ async def transcribe_audio_chunk_with_gemini(
     if not GEMINI_API_KEYS:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
-    if not session.audio_stream_url:
-        session.audio_stream_url = await asyncio.to_thread(_get_ytdlp_audio_url, session.video_id)
-
-    slice_path = CACHE_DIR / session.video_id / f"_slice_{int(start_sec)}.mp3"
-    try:
-        await asyncio.to_thread(
-            _extract_audio_slice_mp3, session.audio_stream_url, start_sec, duration_sec, slice_path
-        )
-    except Exception:
-        # Refresh stream URL once in case it expired
-        session.audio_stream_url = await asyncio.to_thread(_get_ytdlp_audio_url, session.video_id)
-        await asyncio.to_thread(
-            _extract_audio_slice_mp3, session.audio_stream_url, start_sec, duration_sec, slice_path
-        )
-
-    audio_bytes = slice_path.read_bytes()
-    slice_path.unlink(missing_ok=True)
+    audio_bytes = await asyncio.to_thread(
+        _extract_audio_bytes_cached, session, start_sec, duration_sec
+    )
 
     target_desc = _spoken_target_instruction(session.target_lang)
     out_key = "si" if session.target_lang == "si" else "en"
@@ -826,7 +1165,11 @@ def _parse_gemini_json_list(raw_text: str) -> list:
         raw = raw.strip("`")
         if raw.startswith("json"):
             raw = raw[4:].strip()
-    parsed = json.loads(raw)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        sanitized = re.sub(r'\\u(?![0-9a-fA-F]{4})', r'\\\\u', raw)
+        parsed = json.loads(sanitized)
     if isinstance(parsed, dict):
         for val in parsed.values():
             if isinstance(val, list):
@@ -876,9 +1219,16 @@ async def translate_batch_with_gemini(
         mapping = {}
         for item in parsed:
             if isinstance(item, dict) and "i" in item:
-                val = str(item.get(out_key) or item.get("en") or "").strip()
+                val = str(item.get(out_key) or item.get("en") or item.get("text") or "").strip()
                 if val:
                     mapping[int(item["i"])] = val
+        if len(mapping) < len(cues_batch):
+            logger.warning(
+                "Gemini translate returned %d/%d items (sample=%r)",
+                len(mapping),
+                len(cues_batch),
+                (response.text or "")[:160],
+            )
         out = [mapping.get(c.index, "") for c in cues_batch]
         if target_lang == "si":
             # Fix any missed or untranslated Latin-only lines via gtx Sinhala fallback
@@ -887,6 +1237,16 @@ async def translate_batch_with_gemini(
                     try:
                         out[idx] = await asyncio.to_thread(_gtx_translate, c.source_text, "si")
                     except Exception:
+                        out[idx] = out[idx] or c.source_text
+        elif target_lang == "en":
+            # Fix any missed or still-CJK lines so raw Chinese never leaks into English subtitles
+            for idx, c in enumerate(cues_batch):
+                if not out[idx] or (_has_cjk(c.source_text) and _has_cjk(out[idx])):
+                    try:
+                        fixed = await asyncio.to_thread(_gtx_translate, c.source_text, "en")
+                        out[idx] = fixed.strip() or out[idx] or c.source_text
+                    except Exception as gtx_exc:
+                        logger.warning("gtx en fallback failed for cue %d: %s", c.index, gtx_exc)
                         out[idx] = out[idx] or c.source_text
         else:
             out = [out[idx] or c.source_text for idx, c in enumerate(cues_batch)]
@@ -925,6 +1285,206 @@ async def render_tts_mp3(text: str, voice: str, out_path: Path, emotion: str = "
                 raise
 
 
+def _decode_mp3_to_pcm16(audio_bytes: bytes, sample_rate: int = 16000):
+    import array
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(sample_rate), "pipe:1"],
+        input=audio_bytes,
+        capture_output=True,
+        timeout=20,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    samples = array.array("h")
+    usable = len(proc.stdout) - (len(proc.stdout) % 2)
+    samples.frombytes(proc.stdout[:usable])
+    return samples
+
+
+def _estimate_pitch_and_rms(samples, sr: int, start_sec: float, end_sec: float) -> tuple:
+    import math
+    import statistics
+
+    s0 = max(0, int(start_sec * sr))
+    s1 = min(len(samples), int(end_sec * sr))
+    frame_len = int(0.030 * sr)  # 30ms
+    hop = int(0.015 * sr)        # 15ms
+    min_lag = sr // 280          # 280 Hz max F0
+    max_lag = sr // 80           # 80 Hz min F0
+    if s1 - s0 < frame_len + max_lag:
+        return (None, 0.0)
+
+    f0_vals = []
+    rms_vals = []
+    # Cap frames per cue so very long cues stay fast (<5ms)
+    step = max(hop, (s1 - s0) // 45)
+    pos = s0
+    while pos + frame_len + max_lag <= s1:
+        energy = 0.0
+        for i in range(pos, pos + frame_len, 2):
+            v = samples[i] / 32768.0
+            energy += v * v
+        n = frame_len // 2
+        rms = math.sqrt(energy / n)
+        if rms >= 0.015:
+            rms_vals.append(rms)
+            # Autocorrelation on downsampled step=2 for speed
+            best_lag = 0
+            best_corr = 0.0
+            for lag in range(min_lag, max_lag + 1, 2):
+                num = 0.0
+                den_a = 0.0
+                den_b = 0.0
+                for i in range(pos, pos + frame_len, 4):
+                    a = samples[i]
+                    b = samples[i + lag]
+                    num += a * b
+                    den_a += a * a
+                    den_b += b * b
+                if den_a > 0.0 and den_b > 0.0:
+                    corr = num / math.sqrt(den_a * den_b)
+                    if corr > best_corr:
+                        best_corr = corr
+                        best_lag = lag
+            if best_lag > 0 and best_corr >= 0.45:
+                f0_vals.append(sr / float(best_lag))
+        pos += step
+
+    med_f0 = statistics.median(f0_vals) if len(f0_vals) >= 3 else None
+    med_rms = statistics.median(rms_vals) if rms_vals else 0.0
+    return (med_f0, med_rms)
+
+
+_GENDER_ONNX_MODEL_URL = os.getenv(
+    "GENDER_ONNX_URL",
+    "https://huggingface.co/prithivMLmods/Common-Voice-Gender-Detection-ONNX/resolve/main/onnx/model_quantized.onnx",
+)
+_GENDER_ONNX_PATH = CACHE_DIR / "_models" / "gender_model_q8.onnx"
+_GENDER_ONNX_SESSION = None
+_GENDER_ONNX_INPUT_NAME = "input_values"
+_GENDER_ONNX_FAILED = False
+
+
+def _get_gender_onnx_session():
+    global _GENDER_ONNX_SESSION, _GENDER_ONNX_INPUT_NAME, _GENDER_ONNX_FAILED
+    if _GENDER_ONNX_SESSION is not None:
+        return _GENDER_ONNX_SESSION
+    if _GENDER_ONNX_FAILED:
+        return None
+    try:
+        import onnxruntime as ort
+        if not _GENDER_ONNX_PATH.exists() or _GENDER_ONNX_PATH.stat().st_size < 1_000_000:
+            _GENDER_ONNX_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = _GENDER_ONNX_PATH.with_suffix(".tmp")
+            logger.info("Downloading quantized ONNX voice-gender model (~95 MB)...")
+            req = urllib.request.Request(
+                _GENDER_ONNX_MODEL_URL, headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as fh:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            tmp_path.replace(_GENDER_ONNX_PATH)
+            logger.info("Voice-gender ONNX model cached at %s", _GENDER_ONNX_PATH)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 4
+        opts.inter_op_num_threads = 1
+        sess = ort.InferenceSession(
+            str(_GENDER_ONNX_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        _GENDER_ONNX_INPUT_NAME = sess.get_inputs()[0].name
+        _GENDER_ONNX_SESSION = sess
+        return sess
+    except Exception as exc:
+        logger.warning("ONNX gender classifier unavailable (%s); using F0 pitch fallback", exc)
+        _GENDER_ONNX_FAILED = True
+        return None
+
+
+GENDER_FEMALE_MARGIN = float(os.getenv("GENDER_FEMALE_MARGIN", "0.0"))
+
+
+def _predict_gender_onnx(samples, sr: int, start_sec: float, end_sec: float) -> tuple:
+    sess = _get_gender_onnx_session()
+    if sess is None:
+        return (None, None)
+    try:
+        import numpy as np
+        s0 = max(0, int(start_sec * sr))
+        s1 = min(len(samples), int(end_sec * sr))
+        # Need at least 0.35s of audio; cap at 2s for fast CPU inference
+        if s1 - s0 < int(0.35 * sr):
+            return (None, None)
+        max_len = 2 * sr
+        if s1 - s0 > max_len:
+            mid = (s0 + s1) // 2
+            s0 = mid - max_len // 2
+            s1 = mid + max_len // 2
+        wav = np.asarray(samples[s0:s1], dtype=np.float32) / 32768.0
+        std = float(np.std(wav))
+        if std < 0.01:
+            return (None, None)
+        # Wav2Vec2 zero-mean, unit-variance input normalization
+        wav = (wav - float(np.mean(wav))) / (std + 1e-7)
+        inp = wav[None, :]
+        outputs = sess.run(None, {_GENDER_ONNX_INPUT_NAME: inp})
+        logits = outputs[0][0]
+        # prithivMLmods/Common-Voice-Gender-Detection-ONNX id2label: 0=female, 1=male
+        # Require a clear margin before switching to female (Chinese AI male voices run bright)
+        diff = float(logits[0]) - float(logits[1])
+        gender = "female" if diff >= GENDER_FEMALE_MARGIN else "male"
+        return (gender, round(diff, 2))
+    except Exception as exc:
+        logger.debug("ONNX gender prediction failed: %s", exc)
+        return (None, None)
+
+
+def _refine_gender_and_emotion_from_audio(
+    audio_bytes: bytes, chunk_start: float, cues_batch: List[CueItem]
+):
+    import statistics
+
+    samples = _decode_mp3_to_pcm16(audio_bytes, 16000)
+    if not samples:
+        return
+    measurements = []
+    all_rms = []
+    for c in cues_batch:
+        rs = max(0.0, c.start - chunk_start)
+        re_s = max(rs + 0.1, (c.start + c.duration) - chunk_start)
+        onnx_gender, onnx_diff = _predict_gender_onnx(samples, 16000, rs, re_s)
+        f0, rms = _estimate_pitch_and_rms(samples, 16000, rs, re_s)
+        measurements.append((c, onnx_gender, onnx_diff, f0, rms))
+        if rms > 0.0:
+            all_rms.append(rms)
+
+    base_rms = statistics.median(all_rms) if all_rms else 0.0
+    speaker_f0s: Dict[str, List[float]] = {}
+    for c, og, _, f0, _ in measurements:
+        if f0 is not None and c.speaker_id:
+            speaker_f0s.setdefault(c.speaker_id, []).append(f0)
+
+    for c, og, odiff, f0, rms in measurements:
+        if og is not None:
+            # Trust the neural ONNX model directly on each cue's own audio window
+            # (Gemini speaker_id grouping can merge male+female lines under one ID)
+            c.gender = og
+        else:
+            eff_f0 = f0
+            spk_list = speaker_f0s.get(c.speaker_id) if c.speaker_id else None
+            if spk_list and len(spk_list) >= 2:
+                eff_f0 = statistics.median(spk_list)
+            if eff_f0 is not None:
+                c.gender = "female" if eff_f0 >= 180.0 else "male"
+        if base_rms > 0.0 and rms > 0.0 and c.emotion == "neutral":
+            if rms >= base_rms * 1.45:
+                c.emotion = "angry"
+            elif rms <= base_rms * 0.55:
+                c.emotion = "whisper"
+
+
 def _assign_voice_for_speaker(
     session: VideoSession, speaker_id: str, gender: str, multi_same_gender: bool
 ) -> str:
@@ -944,6 +1504,86 @@ def _assign_voice_for_speaker(
     return chosen
 
 
+AUDIO_WINDOW_SECONDS = float(os.getenv("AUDIO_WINDOW_SECONDS", "60.0"))
+
+
+def _slice_local_mp3(src_path: Path, offset_sec: float, duration_sec: float, out_path: Path):
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-ss", f"{max(0.0, offset_sec):.2f}",
+        "-t", f"{duration_sec:.2f}",
+        "-i", str(src_path),
+        "-c", "copy",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError("local audio window slice failed")
+
+
+def _extract_audio_bytes_cached(
+    session: VideoSession, chunk_start: float, chunk_dur: float
+) -> bytes:
+    chunk_end = chunk_start + chunk_dur
+    video_dir = CACHE_DIR / session.video_id
+    video_dir.mkdir(parents=True, exist_ok=True)
+    slice_path = video_dir / f"_mv_{int(chunk_start)}.mp3"
+
+    # Reuse a cached 3-minute local audio window if it covers this chunk
+    win_info = getattr(session, "_audio_win", None)
+    if win_info is not None:
+        win_start, win_end, win_path = win_info
+        if win_path.exists() and chunk_start >= win_start and chunk_end <= win_end:
+            try:
+                t0 = time.monotonic()
+                _slice_local_mp3(win_path, chunk_start - win_start, chunk_dur, slice_path)
+                data = slice_path.read_bytes()
+                slice_path.unlink(missing_ok=True)
+                logger.info("Audio slice %.1f+%.1fs from local window cache (%.2fs)", chunk_start, chunk_dur, time.monotonic() - t0)
+                return data
+            except Exception:
+                slice_path.unlink(missing_ok=True)
+
+    # Fetch a new 3-minute window from the remote stream in one seek
+    win_dur = max(chunk_dur, AUDIO_WINDOW_SECONDS)
+    win_path = video_dir / f"_win_{int(chunk_start)}.mp3"
+    t0 = time.monotonic()
+    if not session.audio_stream_url:
+        session.audio_stream_url = _get_ytdlp_audio_url(session.video_id, session.source_url)
+    try:
+        _extract_audio_slice_mp3(
+            session.audio_stream_url, chunk_start, win_dur, win_path, session.source_url
+        )
+    except subprocess.TimeoutExpired:
+        win_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        session.audio_stream_url = _get_ytdlp_audio_url(session.video_id, session.source_url)
+        _extract_audio_slice_mp3(
+            session.audio_stream_url, chunk_start, win_dur, win_path, session.source_url
+        )
+    elapsed = time.monotonic() - t0
+    logger.info("Fetched %.0fs audio window at %.1fs in %.1fs", win_dur, chunk_start, elapsed)
+
+    # Validate the window by slicing the first chunk BEFORE caching it
+    try:
+        _slice_local_mp3(win_path, 0.0, chunk_dur, slice_path)
+    except Exception:
+        win_path.unlink(missing_ok=True)
+        slice_path.unlink(missing_ok=True)
+        raise
+
+    # Keep only the latest valid window file on disk per video
+    old = getattr(session, "_audio_win", None)
+    if old is not None and old[2] != win_path:
+        old[2].unlink(missing_ok=True)
+    session._audio_win = (chunk_start, chunk_start + win_dur, win_path)
+
+    data = slice_path.read_bytes()
+    slice_path.unlink(missing_ok=True)
+    return data
+
+
 async def analyze_and_translate_with_audio(
     session: VideoSession, cues_batch: List[CueItem]
 ):
@@ -954,22 +1594,9 @@ async def analyze_and_translate_with_audio(
     chunk_end = cues_batch[-1].start + cues_batch[-1].duration + 0.5
     chunk_dur = max(8.0, min(120.0, chunk_end - chunk_start))
 
-    if not session.audio_stream_url:
-        session.audio_stream_url = await asyncio.to_thread(_get_ytdlp_audio_url, session.video_id)
-
-    slice_path = CACHE_DIR / session.video_id / f"_mv_{int(chunk_start)}.mp3"
-    try:
-        await asyncio.to_thread(
-            _extract_audio_slice_mp3, session.audio_stream_url, chunk_start, chunk_dur, slice_path
-        )
-    except Exception:
-        session.audio_stream_url = await asyncio.to_thread(_get_ytdlp_audio_url, session.video_id)
-        await asyncio.to_thread(
-            _extract_audio_slice_mp3, session.audio_stream_url, chunk_start, chunk_dur, slice_path
-        )
-
-    audio_bytes = slice_path.read_bytes()
-    slice_path.unlink(missing_ok=True)
+    audio_bytes = await asyncio.to_thread(
+        _extract_audio_bytes_cached, session, chunk_start, chunk_dur
+    )
 
     payload = [
         {
@@ -1026,11 +1653,33 @@ async def analyze_and_translate_with_audio(
                     val = await asyncio.to_thread(_gtx_translate, c.source_text, "si")
                 except Exception:
                     pass
+            elif session.target_lang == "en" and (not val or (_has_cjk(c.source_text) and _has_cjk(val))):
+                try:
+                    fixed = await asyncio.to_thread(_gtx_translate, c.source_text, "en")
+                    val = fixed.strip() or val
+                except Exception:
+                    pass
             c.english_text = val or c.source_text
             c.speaker_id = str(info.get("speaker", "S1")).strip() or "S1"
             c.gender = str(info.get("gender", "male")).strip().lower()
             emo = str(info.get("emotion", "neutral")).strip().lower()
             c.emotion = emo if emo in EMOTION_PROSODY else "neutral"
+
+    try:
+        await asyncio.to_thread(
+            _refine_gender_and_emotion_from_audio, audio_bytes, chunk_start, cues_batch
+        )
+    except Exception as exc:
+        logger.debug("Acoustic gender/emotion refinement skipped: %s", exc)
+
+
+def _needs_translation(cue: CueItem, target_lang: str) -> bool:
+    txt = cue.english_text
+    if txt is None or not txt.strip():
+        return True
+    if target_lang == "en" and _has_cjk(cue.source_text) and _has_cjk(txt):
+        return True
+    return False
 
 
 async def process_cue_range(
@@ -1045,17 +1694,27 @@ async def process_cue_range(
     if not slice_cues:
         return
 
-    if voice == "auto" and not fast_only:
+    rerender_indices: set = set()
+    if voice in ("auto", "auto_pair") and not fast_only:
         needs_analysis = [
             c for c in slice_cues
-            if c.english_text is None or "auto" not in c.rendered_voices
+            if _needs_translation(c, session.target_lang) or voice not in c.rendered_voices
         ]
         if needs_analysis:
+            prev_meta = {
+                c.index: (c.gender, c.emotion, c.speaker_id)
+                for c in needs_analysis
+            }
             try:
                 await analyze_and_translate_with_audio(session, needs_analysis)
+                rerender_indices = {
+                    c.index
+                    for c in needs_analysis
+                    if (c.gender, c.emotion, c.speaker_id) != prev_meta.get(c.index)
+                }
             except Exception as exc:
                 logger.warning("Auto multi-voice audio analysis failed, falling back to text: %s", exc)
-                to_translate = [c for c in slice_cues if c.english_text is None]
+                to_translate = [c for c in slice_cues if _needs_translation(c, session.target_lang)]
                 if to_translate:
                     translations = await translate_batch_with_gemini(
                         to_translate, session.language_name, session.target_lang
@@ -1063,7 +1722,7 @@ async def process_cue_range(
                     for cue, en_text in zip(to_translate, translations):
                         cue.english_text = en_text
     else:
-        to_translate = [c for c in slice_cues if c.english_text is None]
+        to_translate = [c for c in slice_cues if _needs_translation(c, session.target_lang)]
         if to_translate:
             try:
                 translations = await translate_batch_with_gemini(
@@ -1080,6 +1739,11 @@ async def process_cue_range(
                     detail=f"Gemini translate error ({type(exc).__name__}): {exc}",
                 )
 
+    if fast_only and voice in ("auto", "auto_pair"):
+        # Don't pre-render default-male MP3s before ONNX gender analysis completes
+        # (otherwise the phone caches the wrong voice and rolling_worker skips it)
+        return
+
     male_speakers = {c.speaker_id for c in slice_cues if not c.gender.startswith("f")}
     female_speakers = {c.speaker_id for c in slice_cues if c.gender.startswith("f")}
     multi_male = len(male_speakers) > 1
@@ -1088,21 +1752,28 @@ async def process_cue_range(
     voice_key = _voice_cache_key(voice, session.target_lang)
 
     async def _render_one(cue: CueItem):
-        if voice_key in cue.rendered_voices:
+        if voice_key in cue.rendered_voices and cue.index not in rerender_indices:
             return
         text_en = (cue.english_text or "").strip()
         if not text_en or not any(ch.isalnum() for ch in text_en):
             cue.rendered_voices.add(voice_key)
             return
         is_f = cue.gender.startswith("f")
-        actual_voice = (
-            _assign_voice_for_speaker(
+        if voice == "auto_pair":
+            actual_voice = (
+                ("si-LK-ThiliniNeural" if is_f else "si-LK-SameeraNeural")
+                if session.target_lang == "si"
+                else ("en-US-AvaNeural" if is_f else "en-US-AndrewNeural")
+            )
+            emotion = cue.emotion
+        elif voice == "auto":
+            actual_voice = _assign_voice_for_speaker(
                 session, cue.speaker_id, cue.gender, multi_female if is_f else multi_male
             )
-            if voice == "auto"
-            else _resolve_tts_voice(voice, session.target_lang)
-        )
-        emotion = cue.emotion if voice == "auto" else "neutral"
+            emotion = cue.emotion
+        else:
+            actual_voice = _resolve_tts_voice(voice, session.target_lang)
+            emotion = "neutral"
         mp3_path = CACHE_DIR / session.video_id / voice_key / f"{cue.index}.mp3"
         try:
             await render_tts_mp3(text_en, actual_voice, mp3_path, emotion=emotion)
@@ -1117,7 +1788,7 @@ async def process_cue_range(
     try:
         await asyncio.gather(*[_render_one(c) for c in slice_cues])
         now = time.time()
-        if (now - session.last_saved_at) >= 45.0:
+        if rerender_indices or (now - session.last_saved_at) >= 45.0:
             session.last_saved_at = now
             await asyncio.to_thread(save_session_to_disk, session)
     except Exception as exc:
@@ -1126,6 +1797,29 @@ async def process_cue_range(
             status_code=502,
             detail=f"TTS error ({type(exc).__name__}): {exc}",
         )
+
+
+GAP_FILL_ENABLED = os.getenv("GAP_FILL_ENABLED", "true").lower() in ("1", "true", "yes")
+GAP_FILL_MIN_SECONDS = float(os.getenv("GAP_FILL_MIN_SECONDS", "5.0"))
+GAP_FILL_MAX_SECONDS = float(os.getenv("GAP_FILL_MAX_SECONDS", "30.0"))
+
+
+def _find_next_subtitle_gap(session: VideoSession, focus: int, limit: int) -> Optional[tuple]:
+    filled = getattr(session, "_filled_gaps", None)
+    if filled is None:
+        filled = set()
+        session._filled_gaps = filled
+    cues = session.cues
+    for i in range(focus, max(focus, limit - 1)):
+        gap_start = cues[i].start + cues[i].duration
+        gap_end = cues[i + 1].start
+        if (gap_end - gap_start) < GAP_FILL_MIN_SECONDS:
+            continue
+        key = (int(round(gap_start)), int(round(gap_end)))
+        if key in filled:
+            continue
+        return (gap_start, gap_end, key)
+    return None
 
 
 async def rolling_worker(session: VideoSession):
@@ -1137,20 +1831,57 @@ async def rolling_worker(session: VideoSession):
             voice_key = _voice_cache_key(voice, session.target_lang)
 
             limit = compute_window_end_index(session.cues, focus)
+            near_limit = limit
+            if session.cues and focus < len(session.cues):
+                near_t = session.cues[focus].start + 120.0
+                for idx in range(focus, limit):
+                    if session.cues[idx].start > near_t:
+                        near_limit = idx
+                        break
+
             next_start = None
             for idx in range(focus, limit):
                 if voice_key not in session.cues[idx].rendered_voices:
                     next_start = idx
                     break
 
-            if next_start is not None:
+            near_gap = None
+            if GAP_FILL_ENABLED and not session.is_audio_fallback:
+                # Only prioritize near-term gaps once the immediate next cues are already rendered
+                immediate_ready = all(
+                    voice_key in session.cues[i].rendered_voices
+                    for i in range(focus, min(focus + 3, len(session.cues)))
+                )
+                if immediate_ready:
+                    near_gap = _find_next_subtitle_gap(session, focus, near_limit)
+
+            if near_gap is not None:
+                gap_start, gap_end, gap_key = near_gap
+                session._filled_gaps.add(gap_key)
+                slice_start = max(0.0, gap_start - 0.3)
+                slice_dur = min(GAP_FILL_MAX_SECONDS, (gap_end - gap_start) + 0.6)
                 try:
-                    batch_n = 20 if voice == "auto" else TTS_WAVE_SIZE
-                    if voice != "auto":
+                    added = await transcribe_audio_chunk_with_gemini(
+                        session, slice_start, slice_dur
+                    )
+                    logger.info(
+                        "Gap-fill %.1f-%.1fs (%.1fs): added %d cue(s)",
+                        gap_start,
+                        gap_end,
+                        gap_end - gap_start,
+                        added,
+                    )
+                except Exception as exc:
+                    logger.warning("Gap-fill %.1f-%.1fs failed: %s", gap_start, gap_end, exc)
+                    await asyncio.sleep(2.0)
+            elif next_start is not None:
+                try:
+                    batch_n = 10 if voice in ("auto", "auto_pair") else TTS_WAVE_SIZE
+                    if voice not in ("auto", "auto_pair"):
                         translate_span = TTS_WAVE_SIZE if _gemini_in_cooldown() else BATCH_SIZE
                         untranslated = [
                             c for c in session.cues[next_start:min(next_start + translate_span, len(session.cues))]
-                            if c.english_text is None
+                            if _needs_translation(c, session.target_lang)
                         ]
                         if untranslated:
                             translations = await translate_batch_with_gemini(
@@ -1180,6 +1911,29 @@ async def rolling_worker(session: VideoSession):
                     except Exception as exc:
                         logger.warning("Audio fallback chunk error: %s", exc)
                         await asyncio.sleep(3.0)
+                else:
+                    await asyncio.sleep(1.0)
+            elif GAP_FILL_ENABLED and not session.is_audio_fallback:
+                gap = _find_next_subtitle_gap(session, focus, limit)
+                if gap is not None:
+                    gap_start, gap_end, gap_key = gap
+                    session._filled_gaps.add(gap_key)
+                    slice_start = max(0.0, gap_start - 0.3)
+                    slice_dur = min(GAP_FILL_MAX_SECONDS, (gap_end - gap_start) + 0.6)
+                    try:
+                        added = await transcribe_audio_chunk_with_gemini(
+                            session, slice_start, slice_dur
+                        )
+                        logger.info(
+                            "Gap-fill %.1f-%.1fs (%.1fs): added %d cue(s)",
+                            gap_start,
+                            gap_end,
+                            gap_end - gap_start,
+                            added,
+                        )
+                    except Exception as exc:
+                        logger.warning("Gap-fill %.1f-%.1fs failed: %s", gap_start, gap_end, exc)
+                        await asyncio.sleep(2.0)
                 else:
                     await asyncio.sleep(1.0)
             else:
@@ -1217,6 +1971,17 @@ class PrepareRequest(BaseModel):
     voice: str = "en-US-AndrewNeural"
     lang: Optional[str] = None
     target_lang: str = "en"
+    source_url: Optional[str] = None
+
+
+class PrepareCuesRequest(BaseModel):
+    video_id: str
+    vtt_text: str
+    lang: str = "auto"
+    start_seconds: float = 0.0
+    voice: str = "en-US-AndrewNeural"
+    target_lang: str = "en"
+    source_url: Optional[str] = None
 
 
 @app.get("/health")
@@ -1264,7 +2029,67 @@ def _walk_video_renderers(node, out: list):
             _walk_video_renderers(item, out)
 
 
-def _search_youtube_html(query: str, duration: float) -> Optional[dict]:
+def _title_tokens(text: str) -> set:
+    cleaned = re.sub(r"[^\w\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", " ", text.lower())
+    tokens = set()
+    for part in cleaned.split():
+        if _has_cjk(part):
+            # Split CJK runs into bigrams (or single char) since CJK has no spaces
+            cjk_runs = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", part)
+            for run in cjk_runs:
+                if len(run) == 1:
+                    tokens.add(run)
+                else:
+                    for i in range(len(run) - 1):
+                        tokens.add(run[i : i + 2])
+            for non_cjk in re.findall(r"[a-z0-9]+", part):
+                if len(non_cjk) > 1:
+                    tokens.add(non_cjk)
+        elif len(part) > 1:
+            tokens.add(part)
+    return tokens
+
+
+def _score_youtube_candidate(
+    cand_title: str,
+    cand_channel: str,
+    cand_dur: float,
+    target_title: str,
+    target_channel: str,
+    target_dur: float,
+    idx: int,
+) -> float:
+    t_tokens = _title_tokens(target_title)
+    c_tokens = _title_tokens(cand_title)
+    if t_tokens:
+        overlap = len(t_tokens & c_tokens) / len(t_tokens)
+    else:
+        overlap = 1.0
+
+    # Penalize unrelated titles heavily so duration coincidence can't pick a wrong movie
+    title_penalty = (1.0 - overlap) * 120.0
+    if overlap < 0.3:
+        title_penalty += 5000.0
+
+    chan_penalty = 0.0
+    tc = re.sub(r"\s+", "", target_channel.lower())
+    cc = re.sub(r"\s+", "", cand_channel.lower())
+    if tc and cc:
+        chan_penalty = -30.0 if (tc in cc or cc in tc) else 40.0
+
+    if target_dur > 0 and cand_dur > 0:
+        dur_penalty = min(abs(cand_dur - target_dur), 600.0) * 0.5
+    elif target_dur > 0:
+        dur_penalty = 200.0
+    else:
+        dur_penalty = 0.0
+
+    return title_penalty + chan_penalty + dur_penalty + idx * 0.5
+
+
+def _search_youtube_html(
+    query: str, duration: float, target_title: str = "", target_channel: str = ""
+) -> Optional[dict]:
     url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
     req = urllib.request.Request(
         url,
@@ -1297,25 +2122,26 @@ def _search_youtube_html(query: str, duration: float) -> Optional[dict]:
             edur = _parse_duration_text(len_txt) if len_txt else 0.0
             runs = ((vr.get("title") or {}).get("runs") or [])
             vtitle = "".join(str(r.get("text", "")) for r in runs).strip() or query
-            if duration > 0 and edur > 0:
-                score = abs(edur - duration) + idx * 0.5
-            elif duration > 0 and edur == 0:
-                score = 10000.0 + idx
-            else:
-                score = float(idx)
+            chan_runs = ((vr.get("ownerText") or {}).get("runs") or [])
+            vchan = "".join(str(r.get("text", "")) for r in chan_runs).strip()
+            score = _score_youtube_candidate(
+                vtitle, vchan, edur, target_title or query, target_channel, duration, idx
+            )
             if score < best_score:
                 best_score = score
-                best = {"video_id": vid, "title": vtitle}
+                best = {"video_id": vid, "title": vtitle, "_score": best_score}
         if best:
             return best
 
     vid_only = re.findall(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html)
     if not vid_only:
         return None
-    return {"video_id": vid_only[0], "title": query}
+    return {"video_id": vid_only[0], "title": query, "_score": 9999.0}
 
 
-def _search_youtube_ytdlp(query: str, duration: float) -> Optional[dict]:
+def _search_youtube_ytdlp(
+    query: str, duration: float, target_title: str = "", target_channel: str = ""
+) -> Optional[dict]:
     cmd = [
         "yt-dlp",
         "--flat-playlist",
@@ -1338,13 +2164,15 @@ def _search_youtube_ytdlp(query: str, duration: float) -> Optional[dict]:
         if not vid:
             continue
         edur = entry.get("duration")
-        if duration > 0 and isinstance(edur, (int, float)) and edur > 0:
-            score = abs(float(edur) - duration) + idx * 0.5
-        else:
-            score = float(idx)
+        cand_dur = float(edur) if isinstance(edur, (int, float)) and edur > 0 else 0.0
+        vtitle = str(entry.get("title") or query)
+        vchan = str(entry.get("channel") or entry.get("uploader") or "")
+        score = _score_youtube_candidate(
+            vtitle, vchan, cand_dur, target_title or query, target_channel, duration, idx
+        )
         if score < best_score:
             best_score = score
-            best = {"video_id": vid, "title": entry.get("title") or query}
+            best = {"video_id": vid, "title": vtitle, "_score": best_score}
     return best
 
 
@@ -1361,24 +2189,59 @@ def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional
     if len(clean_title) > 36:
         queries.append(clean_title[:36].strip())
 
+    best = None
+    best_score = float("inf")
+
     for q in queries:
         if not q:
             continue
         try:
-            hit = _search_youtube_html(q, duration)
+            hit = _search_youtube_html(q, duration, title, channel)
             if hit:
-                return hit
+                s = float(hit.get("_score", 9999.0))
+                if s < best_score:
+                    best = hit
+                    best_score = s
+                if best_score < 100.0:
+                    break
         except Exception as exc:
             logger.debug("HTML search failed for %r: %s", q, exc)
 
-    for q in queries[:2]:
-        try:
-            hit = _search_youtube_ytdlp(q, duration)
-            if hit:
-                return hit
-        except Exception as exc:
-            logger.debug("yt-dlp search failed for %r: %s", q, exc)
-    return None
+    if best_score >= 100.0:
+        for q in queries[:2]:
+            try:
+                hit = _search_youtube_ytdlp(q, duration, title, channel)
+                if hit:
+                    s = float(hit.get("_score", 9999.0))
+                    if s < best_score:
+                        best = hit
+                        best_score = s
+                    if best_score < 100.0:
+                        break
+            except Exception as exc:
+                logger.debug("yt-dlp search failed for %r: %s", q, exc)
+
+    if not best:
+        return None
+    if best_score >= 4000.0:
+        logger.warning(
+            "No confident match for %r (best was %s %r score=%.1f)",
+            title,
+            best["video_id"],
+            best["title"],
+            best_score,
+        )
+        return None
+    logger.info(
+        "Resolved %r (dur=%.0fs, chan=%r) -> %s %r (score=%.1f)",
+        title,
+        duration,
+        channel,
+        best["video_id"],
+        best["title"],
+        best_score,
+    )
+    return {"video_id": best["video_id"], "title": best["title"]}
 
 
 @app.get("/api/resolve")
@@ -1414,6 +2277,13 @@ async def prepare_video(
     x_dub_token: Optional[str] = Header(default=None),
 ):
     check_auth(token, x_dub_token)
+    logger.info(
+        "POST /api/prepare video_id=%s start=%.1f target=%s source_url=%s",
+        req.video_id,
+        req.start_seconds,
+        req.target_lang,
+        req.source_url,
+    )
     voice = req.voice if req.voice in VALID_VOICE_IDS else "en-US-AndrewNeural"
     target_lang = _normalize_target_lang(req.target_lang)
     session_key = req.video_id if target_lang == "en" else f"{req.video_id}:{target_lang}"
@@ -1422,7 +2292,17 @@ async def prepare_video(
     if session is None or (req.lang and req.lang.lower() != session.language_code.lower()):
         if session and session.worker_task:
             session.worker_task.cancel()
-        session = await asyncio.to_thread(load_youtube_cues, req.video_id, req.lang, target_lang)
+        if req.source_url and req.source_url.strip():
+            clean_url = _normalize_source_url(req.source_url.strip()) or req.source_url.strip()
+            session = await asyncio.to_thread(
+                load_external_url_cues,
+                req.video_id,
+                clean_url,
+                req.lang,
+                target_lang,
+            )
+        else:
+            session = await asyncio.to_thread(load_youtube_cues, req.video_id, req.lang, target_lang)
         SESSIONS[session_key] = session
 
     session.target_voice = voice
@@ -1437,6 +2317,12 @@ async def prepare_video(
                 except HTTPException:
                     raise
                 except Exception as exc:
+                    logger.warning(
+                        "Audio transcription failed for %s at %.1fs: %s",
+                        session.video_id,
+                        req.start_seconds,
+                        exc,
+                    )
                     raise HTTPException(
                         status_code=502,
                         detail=f"Audio transcription failed ({type(exc).__name__}): {exc}",
@@ -1446,6 +2332,77 @@ async def prepare_video(
     session.focus_index = start_idx
 
     # Fast initial batch (5 cues) without blocking on yt-dlp audio extraction
+    await process_cue_range(session, start_idx, INITIAL_BATCH_SIZE, voice, fast_only=True)
+
+    if session.worker_task is None or session.worker_task.done():
+        session.worker_task = asyncio.create_task(rolling_worker(session))
+
+    return {
+        "video_id": session.video_id,
+        "language_code": session.language_code,
+        "language_name": session.language_name,
+        "available_languages": session.available_languages,
+        "total_cues": len(session.cues),
+        "voice": voice,
+        "target_lang": target_lang,
+    }
+
+
+@app.post("/api/prepare_cues")
+async def prepare_cues(
+    req: PrepareCuesRequest,
+    token: Optional[str] = Query(default=None),
+    x_dub_token: Optional[str] = Header(default=None),
+):
+    check_auth(token, x_dub_token)
+    logger.info(
+        "POST /api/prepare video_id=%s start=%.1f target=%s source_url=%s",
+        req.video_id,
+        req.start_seconds,
+        req.target_lang,
+        req.source_url,
+    )
+    voice = req.voice if req.voice in VALID_VOICE_IDS else "en-US-AndrewNeural"
+    target_lang = _normalize_target_lang(req.target_lang)
+    session_key = req.video_id if target_lang == "en" else f"{req.video_id}:{target_lang}"
+
+    entries = _parse_vtt_cues(req.vtt_text or "")
+    if not entries:
+        raise HTTPException(status_code=400, detail="No valid subtitle cues found in VTT")
+
+    lang_code = (req.lang or "auto").strip()
+    is_en_src = lang_code.lower().startswith("en") and all(not _has_cjk(e["text"]) for e in entries[:5])
+    cues = [
+        CueItem(
+            index=i,
+            start=float(e["start"]),
+            duration=float(e["duration"]),
+            source_text=e["text"],
+            english_text=e["text"] if (target_lang == "en" and is_en_src) else None,
+        )
+        for i, e in enumerate(entries)
+    ]
+
+    old = SESSIONS.get(session_key)
+    if old and old.worker_task:
+        old.worker_task.cancel()
+
+    session = VideoSession(
+        video_id=req.video_id,
+        language_code=lang_code,
+        language_name=f"Web ({lang_code})",
+        available_languages=[{"code": lang_code, "name": f"Web ({lang_code})", "generated": False}],
+        cues=cues,
+        target_lang=target_lang,
+        target_voice=voice,
+        source_url=req.source_url,
+        is_audio_fallback=False,
+        next_cue_index=len(cues),
+    )
+    SESSIONS[session_key] = session
+
+    start_idx = find_index_for_time(session.cues, req.start_seconds)
+    session.focus_index = start_idx
     await process_cue_range(session, start_idx, INITIAL_BATCH_SIZE, voice, fast_only=True)
 
     if session.worker_task is None or session.worker_task.done():
@@ -1492,6 +2449,12 @@ async def get_cues(
                 except HTTPException:
                     raise
                 except Exception as exc:
+                    logger.warning(
+                        "Audio transcription failed for %s at %.1fs: %s",
+                        session.video_id,
+                        req.start_seconds,
+                        exc,
+                    )
                     raise HTTPException(
                         status_code=502,
                         detail=f"Audio transcription failed ({type(exc).__name__}): {exc}",

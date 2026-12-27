@@ -10,7 +10,8 @@ data class WatchedVideo(
     val url: String,
     val title: String,
     val positionSeconds: Long,
-    val updatedAtMillis: Long
+    val updatedAtMillis: Long,
+    val thumbnailUrl: String = ""
 )
 
 data class WishlistVideo(
@@ -24,17 +25,25 @@ class WatchHistoryManager(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun saveProgress(videoId: String, url: String, title: String, positionSeconds: Long) {
+    fun saveProgress(
+        videoId: String,
+        url: String,
+        title: String,
+        positionSeconds: Long,
+        thumbnailUrl: String = ""
+    ) {
         if (videoId.isBlank()) return
         val list = getHistory().toMutableList()
         val existingIdx = list.indexOfFirst { it.videoId == videoId }
+        val existingThumb = if (existingIdx >= 0) list[existingIdx].thumbnailUrl else ""
         val cleanTitle = title.ifBlank { "YouTube ($videoId)" }
         val entry = WatchedVideo(
             videoId = videoId,
             url = url,
             title = cleanTitle,
             positionSeconds = positionSeconds.coerceAtLeast(0L),
-            updatedAtMillis = System.currentTimeMillis()
+            updatedAtMillis = System.currentTimeMillis(),
+            thumbnailUrl = thumbnailUrl.ifBlank { existingThumb }
         )
         if (existingIdx >= 0) {
             list.removeAt(existingIdx)
@@ -65,7 +74,8 @@ class WatchHistoryManager(context: Context) {
                         url = obj.optString("url", ""),
                         title = obj.optString("title", "YouTube Video"),
                         positionSeconds = obj.optLong("positionSeconds", 0L),
-                        updatedAtMillis = obj.optLong("updatedAtMillis", 0L)
+                        updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
+                        thumbnailUrl = obj.optString("thumbnailUrl", "")
                     )
                 )
             }
@@ -220,6 +230,7 @@ class WatchHistoryManager(context: Context) {
                 put("title", item.title)
                 put("positionSeconds", item.positionSeconds)
                 put("updatedAtMillis", item.updatedAtMillis)
+                if (item.thumbnailUrl.isNotBlank()) put("thumbnailUrl", item.thumbnailUrl)
             }
             arr.put(obj)
         }
@@ -241,6 +252,39 @@ class WatchHistoryManager(context: Context) {
         private const val KEY_TARGET_LANG = "target_lang"
         private const val DEFAULT_VOICE = "en-US-AndrewNeural"
         private const val MAX_HISTORY = 30
+
+        fun isBilibiliUrl(rawUrl: String): Boolean {
+            return try {
+                val host = Uri.parse(rawUrl.trim()).host?.lowercase() ?: return false
+                host.contains("bilibili.com") || host.contains("bilibili.tv") || host.contains("b23.tv")
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun isIgniteDramaUrl(rawUrl: String): Boolean {
+            return try {
+                val host = Uri.parse(rawUrl.trim()).host?.lowercase() ?: return false
+                host.contains("ignitedrama.com")
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun isExternalVideoUrl(rawUrl: String): Boolean {
+            return isBilibiliUrl(rawUrl) || isIgniteDramaUrl(rawUrl)
+        }
+
+        fun makeExternalVideoId(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            val bvMatch = Regex("""(BV[0-9A-Za-z]{10})""").find(trimmed)
+            if (bvMatch != null) return "bili_${bvMatch.groupValues[1]}"
+            val digest = java.security.MessageDigest.getInstance("SHA-1")
+                .digest(trimmed.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val prefix = if (isIgniteDramaUrl(trimmed)) "ign" else if (isBilibiliUrl(trimmed)) "bili" else "ext"
+            return "${prefix}_${digest.take(10)}"
+        }
 
         fun extractVideoId(rawUrl: String): String? {
             return try {

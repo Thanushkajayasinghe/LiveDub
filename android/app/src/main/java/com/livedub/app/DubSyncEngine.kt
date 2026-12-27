@@ -81,6 +81,9 @@ class DubSyncEngine(
     @Volatile var syncOffsetSec: Float = 0.0f
 
     private var currentVideoId: String = ""
+    private var currentSourceUrl: String? = null
+    private var currentVttText: String? = null
+    private var currentVttLang: String? = null
     private var currentServerUrl: String = ""
     private var currentToken: String = ""
     private var currentVoice: String = "en-US-AndrewNeural"
@@ -98,12 +101,18 @@ class DubSyncEngine(
         authToken: String,
         voice: String,
         lang: String? = null,
-        targetLang: String = "en"
+        targetLang: String = "en",
+        sourceUrl: String? = null,
+        vttText: String? = null,
+        vttLang: String? = null
     ) {
         stop()
         val gen = sessionGeneration.incrementAndGet()
         isActiveDubbing = true
         currentVideoId = videoId
+        currentSourceUrl = sourceUrl?.takeIf { it.isNotBlank() }
+        currentVttText = vttText?.takeIf { it.isNotBlank() }
+        currentVttLang = vttLang?.takeIf { it.isNotBlank() }
         currentServerUrl = serverUrl.trimEnd('/')
         currentToken = authToken
         currentVoice = voice
@@ -321,15 +330,26 @@ class DubSyncEngine(
         voice: String,
         lang: String?
     ): JSONObject {
+        val vtt = currentVttText
+        val useVttEndpoint = !vtt.isNullOrBlank()
+        val endpoint = if (useVttEndpoint) "$currentServerUrl/api/prepare_cues" else "$currentServerUrl/api/prepare"
         val bodyObj = JSONObject().apply {
             put("video_id", videoId)
             put("start_seconds", startSeconds)
             put("voice", voice)
             put("target_lang", currentTargetLang)
-            if (!lang.isNullOrBlank()) put("lang", lang)
+            if (useVttEndpoint) {
+                put("vtt_text", vtt)
+                put("lang", currentVttLang ?: lang ?: "auto")
+            } else if (!lang.isNullOrBlank()) {
+                put("lang", lang)
+            }
+            if (!currentSourceUrl.isNullOrBlank()) {
+                put("source_url", currentSourceUrl)
+            }
         }
         val reqBuilder = Request.Builder()
-            .url("$currentServerUrl/api/prepare")
+            .url(endpoint)
             .post(bodyObj.toString().toMediaTypeJson())
         if (currentToken.isNotEmpty()) {
             reqBuilder.addHeader("X-Dub-Token", currentToken)
@@ -522,11 +542,13 @@ class DubSyncEngine(
     companion object {
         val DEFAULT_VOICES = listOf(
             VoiceOption("auto", "Auto Multi-Voice (Male/Female + Emotion)", "Auto"),
+            VoiceOption("auto_pair", "Andrew & Ava (All Male/Female)", "Auto"),
             VoiceOption("en-US-AndrewNeural", "Andrew (US Male)", "Male"),
             VoiceOption("en-US-BrianNeural", "Brian (US Male)", "Male"),
             VoiceOption("en-US-GuyNeural", "Guy (US Male)", "Male"),
             VoiceOption("en-GB-RyanNeural", "Ryan (UK Male)", "Male"),
             VoiceOption("en-US-AvaNeural", "Ava (US Female)", "Female"),
+            VoiceOption("en-US-AriaNeural", "Aria (US Female)", "Female"),
             VoiceOption("en-US-EmmaNeural", "Emma (US Female)", "Female"),
             VoiceOption("en-US-JennyNeural", "Jenny (US Female)", "Female"),
             VoiceOption("en-GB-SoniaNeural", "Sonia (UK Female)", "Female"),

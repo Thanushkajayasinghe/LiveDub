@@ -23,6 +23,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -65,6 +66,12 @@ class MainActivity : AppCompatActivity() {
     private var pendingSeekVideoId: String? = null
     private var currentVideoId: String? = null
     private var currentVideoUrl: String = ""
+    private var currentVideoThumbUrl: String = ""
+    private var currentSourceUrl: String? = null
+    private var lastCapturedVttText: String? = null
+    private var lastCapturedVttLang: String = "auto"
+    private var lastExternalVideoSrc: String = ""
+    private var defaultUserAgent: String = ""
     private var currentVideoTitle: String = "YouTube"
     private var duckPercent: Int = 15
     private var dubPercent: Int = 100
@@ -246,8 +253,10 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
+        defaultUserAgent = settings.userAgentString
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(binding.webView, true)
+        binding.webView.addJavascriptInterface(LiveDubWebBridge(), "LiveDubBridge")
 
         binding.webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -255,14 +264,27 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
-                return !(url.startsWith("http://") || url.startsWith("https://"))
+                val lower = url.lowercase()
+                if (lower.contains("play.google.com/store") ||
+                    lower.contains("apps.apple.com") ||
+                    lower.contains("d.bilibili.com")
+                ) {
+                    return true
+                }
+                return !(lower.startsWith("http://") || lower.startsWith("https://"))
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null) {
                     binding.etUrl.setText(url)
-                    injectCleanVideoPlayerJs()
+                    if (WatchHistoryManager.isExternalVideoUrl(url)) {
+                        currentSourceUrl = url
+                        currentVideoUrl = url
+                        injectExternalVideoBridgeJs()
+                    } else {
+                        injectCleanVideoPlayerJs()
+                    }
                     applyPendingSeekIfReady(url)
                 }
             }
@@ -331,9 +353,25 @@ class MainActivity : AppCompatActivity() {
             } else false
         }
 
+        binding.btnClearUrl.setOnClickListener {
+            binding.etUrl.setText("")
+            binding.etUrl.requestFocus()
+        }
+        binding.etUrl.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                binding.btnClearUrl.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        binding.btnSiteYouTube.setOnClickListener { loadYouTubeUrl("https://m.youtube.com") }
+        binding.btnSiteBilibili.setOnClickListener { loadYouTubeUrl("https://www.bilibili.com") }
+        binding.btnSiteIgniteDrama.setOnClickListener { loadYouTubeUrl("https://www.ignitedrama.com") }
+
         binding.btnHome.setOnClickListener {
             saveCurrentPlayerProgress()
             stopDubbing()
+            stopWebVideoPlayback()
             showHomePage()
         }
         binding.btnHistory.setOnClickListener { showHistoryPage() }
@@ -355,6 +393,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         setActiveNavTab(binding.btnHome)
+        makeCaptionDraggable(binding.tvVideoCaption)
+        makeCaptionDraggable(binding.tvVideoCaptionFs)
         updateDubButton()
         updateDubVoiceChip()
         updateCcChip()
@@ -372,9 +412,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnWishlistBack.setOnClickListener {
             binding.wishlistPage.visibility = View.GONE
             setActiveNavTab(binding.btnHome)
-        updateDubButton()
-        updateDubVoiceChip()
-        updateCcChip()
+            updateDubButton()
+            updateDubVoiceChip()
+            updateCcChip()
         }
         binding.btnWishlistPaste.setOnClickListener {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -403,9 +443,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnHistoryBack.setOnClickListener {
             binding.historyPage.visibility = View.GONE
             setActiveNavTab(binding.btnHome)
-        updateDubButton()
-        updateDubVoiceChip()
-        updateCcChip()
+            updateDubButton()
+            updateDubVoiceChip()
+            updateCcChip()
         }
         binding.btnHistoryClear.setOnClickListener {
             for (item in historyManager.getHistory()) {
@@ -419,9 +459,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnSettingsBack.setOnClickListener {
             binding.settingsPage.visibility = View.GONE
             setActiveNavTab(binding.btnHome)
-        updateDubButton()
-        updateDubVoiceChip()
-        updateCcChip()
+            updateDubButton()
+            updateDubVoiceChip()
+            updateCcChip()
         }
         updateTargetLangButtons()
         binding.btnTargetEn.setOnClickListener {
@@ -541,19 +581,23 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (binding.historyPage.visibility == View.VISIBLE) {
                     binding.historyPage.visibility = View.GONE
+                    setActiveNavTab(binding.btnHome)
                     return
                 }
                 if (binding.wishlistPage.visibility == View.VISIBLE) {
                     binding.wishlistPage.visibility = View.GONE
+                    setActiveNavTab(binding.btnHome)
                     return
                 }
                 if (binding.settingsPage.visibility == View.VISIBLE) {
                     binding.settingsPage.visibility = View.GONE
+                    setActiveNavTab(binding.btnHome)
                     return
                 }
                 if (binding.emptyState.visibility != View.VISIBLE) {
                     saveCurrentPlayerProgress()
                     stopDubbing()
+                    stopWebVideoPlayback()
                     showHomePage()
                     return
                 }
@@ -578,6 +622,7 @@ class MainActivity : AppCompatActivity() {
         if (!clipText.isNullOrEmpty()) {
             val url = Regex("https?://\\S+").find(clipText)?.value ?: clipText
             binding.etUrl.setText(url)
+            Toast.makeText(this, "URL pasted — loading...", Toast.LENGTH_SHORT).show()
             loadYouTubeUrl(url)
         } else {
             Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
@@ -646,6 +691,7 @@ class MainActivity : AppCompatActivity() {
                     videoId = item.videoId,
                     title = item.title,
                     subtitle = "▶ Resume at ${WatchHistoryManager.formatDuration(item.positionSeconds)}",
+                    thumbnailUrl = item.thumbnailUrl,
                     onOpen = {
                         loadYouTubeUrl(item.url, resumeFromSeconds = item.positionSeconds)
                     },
@@ -674,6 +720,7 @@ class MainActivity : AppCompatActivity() {
                     videoId = item.videoId,
                     title = item.title,
                     subtitle = "▶ Resume at ${WatchHistoryManager.formatDuration(item.positionSeconds)}",
+                    thumbnailUrl = item.thumbnailUrl,
                     onOpen = {
                         binding.historyPage.visibility = View.GONE
                         loadYouTubeUrl(item.url, resumeFromSeconds = item.positionSeconds)
@@ -725,7 +772,8 @@ class MainActivity : AppCompatActivity() {
         title: String,
         subtitle: String,
         onOpen: () -> Unit,
-        onDelete: (() -> Unit)?
+        onDelete: (() -> Unit)?,
+        thumbnailUrl: String = ""
     ): View {
         val dp = resources.displayMetrics.density
         val card = LinearLayout(this).apply {
@@ -768,7 +816,7 @@ class MainActivity : AppCompatActivity() {
         }
         thumbFrame.addView(ivThumb)
         thumbFrame.addView(ivPlayBadge)
-        loadThumbnailAsync(videoId, ivThumb)
+        loadThumbnailAsync(videoId, ivThumb, thumbnailUrl)
 
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -826,15 +874,23 @@ class MainActivity : AppCompatActivity() {
         return card
     }
 
-    private fun loadThumbnailAsync(videoId: String, target: ImageView) {
+    private fun loadThumbnailAsync(videoId: String, target: ImageView, customThumbUrl: String = "") {
         thumbCache.get(videoId)?.let { cached ->
             target.setImageBitmap(cached)
             return
         }
+        val url = when {
+            customThumbUrl.isNotBlank() -> customThumbUrl
+            videoId.length == 11 && !videoId.contains("_") -> "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
+            else -> return
+        }
         uiScope.launch(Dispatchers.IO) {
             val bmp = try {
-                val url = "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
-                thumbHttp.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                val reqBuilder = Request.Builder().url(url)
+                if (url.contains("hdslb.com") || url.contains("bilibili")) {
+                    reqBuilder.addHeader("Referer", "https://www.bilibili.com/")
+                }
+                thumbHttp.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) null
                     else resp.body?.bytes()?.let { bytes ->
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -852,9 +908,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun stopWebVideoPlayback() {
+        binding.webView.evaluateJavascript(
+            "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();m.muted=true;});}catch(e){}",
+            null
+        )
+        binding.webView.onPause()
+        binding.webView.pauseTimers()
+    }
+
     private fun showEmptyState(show: Boolean) {
         binding.emptyState.visibility = if (show) View.VISIBLE else View.GONE
-        binding.webView.visibility = if (show) View.INVISIBLE else View.VISIBLE
+        binding.webView.visibility = if (show) View.GONE else View.VISIBLE
         if (show) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -872,10 +937,66 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadYouTubeUrl(rawUrl: String, resumeFromSeconds: Long? = null) {
-        val videoId = WatchHistoryManager.extractVideoId(rawUrl)
-        if (videoId == null) {
-            Toast.makeText(this, "Please enter a valid YouTube video URL", Toast.LENGTH_SHORT).show()
+        binding.webView.onResume()
+        binding.webView.resumeTimers()
+        val trimmed = rawUrl.trim()
+        val ytId = WatchHistoryManager.extractVideoId(trimmed)
+        if (ytId == null && WatchHistoryManager.isExternalVideoUrl(trimmed)) {
+            stopDubbing()
+            selectedLangCode = null
+            availableLanguages = emptyList()
+            binding.btnLang.isEnabled = false
+            binding.btnLang.text = "Lang: Auto"
+
+            val extId = WatchHistoryManager.makeExternalVideoId(trimmed)
+            currentVideoId = extId
+            currentVideoUrl = trimmed
+            currentSourceUrl = trimmed
+            lastCapturedVttText = null
+            lastCapturedVttLang = "auto"
+            lastExternalVideoSrc = ""
+            currentVideoTitle = when {
+                WatchHistoryManager.isIgniteDramaUrl(trimmed) -> "IgniteDrama"
+                WatchHistoryManager.isBilibiliUrl(trimmed) -> "Bilibili"
+                else -> "Web Video"
+            }
+            pendingSeekVideoId = null
+            pendingSeekSeconds = 0L
+            binding.tvResumeInfo.text = ""
+            val isBili = WatchHistoryManager.isBilibiliUrl(trimmed)
+            binding.webView.settings.userAgentString = if (isBili) {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            } else {
+                defaultUserAgent
+            }
+            val loadUrl = if (isBili) {
+                trimmed.replace("://m.bilibili.com/", "://www.bilibili.com/")
+            } else {
+                trimmed
+            }
+            currentVideoUrl = loadUrl
+            currentSourceUrl = loadUrl
+            binding.etUrl.setText(loadUrl)
+            binding.historyPage.visibility = View.GONE
+            binding.wishlistPage.visibility = View.GONE
+            binding.settingsPage.visibility = View.GONE
+            showEmptyState(false)
+            binding.webView.loadUrl(loadUrl)
             return
+        }
+
+        val videoId = ytId
+        if (videoId == null) {
+            Toast.makeText(this, "Enter a valid YouTube, Bilibili, or IgniteDrama URL", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        currentSourceUrl = null
+        lastCapturedVttText = null
+        lastCapturedVttLang = "auto"
+        lastExternalVideoSrc = ""
+        if (defaultUserAgent.isNotEmpty()) {
+            binding.webView.settings.userAgentString = defaultUserAgent
         }
 
         stopDubbing()
@@ -912,13 +1033,215 @@ class MainActivity : AppCompatActivity() {
         binding.webView.loadUrl(watchUrl)
     }
 
+    private inner class LiveDubWebBridge {
+        @JavascriptInterface
+        fun onVttCaptured(lang: String, vttText: String) {
+            if (vttText.isBlank() || !vttText.contains("-->")) return
+            handler.post {
+                val cleanLang = lang.ifBlank { "auto" }
+                val isBetter = lastCapturedVttText.isNullOrBlank() ||
+                    (cleanLang.lowercase().startsWith("en") && !lastCapturedVttLang.lowercase().startsWith("en"))
+                if (isBetter) {
+                    lastCapturedVttLang = cleanLang
+                    lastCapturedVttText = vttText
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onVideoSrcChanged(src: String) {
+            if (src.isBlank()) return
+            handler.post {
+                if (lastExternalVideoSrc.isNotBlank() && lastExternalVideoSrc != src) {
+                    // New episode started inside IgniteDrama / Bilibili SPA player
+                    val wasDubbing = dubEngine.isActiveDubbing
+                    stopDubbing()
+                    lastCapturedVttText = null
+                    lastCapturedVttLang = "auto"
+                    currentVideoId = WatchHistoryManager.makeExternalVideoId(src)
+                    if (wasDubbing) {
+                        handler.postDelayed({ startDubbingForCurrentVideo() }, 900L)
+                    }
+                }
+                lastExternalVideoSrc = src
+            }
+        }
+
+        @JavascriptInterface
+        fun onMetaCaptured(title: String, thumbUrl: String) {
+            handler.post {
+                val cleanTitle = title.trim()
+                if (cleanTitle.isNotBlank()) currentVideoTitle = cleanTitle
+                var cleanThumb = thumbUrl.trim()
+                if (cleanThumb.startsWith("//")) cleanThumb = "https:$cleanThumb"
+                if (cleanThumb.startsWith("http")) {
+                    currentVideoThumbUrl = cleanThumb
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onFullscreenChanged(enter: Boolean) {
+            handler.post {
+                if (customFullscreenView != null) return@post
+                setFullscreenSystemUi(enter)
+                requestedOrientation = if (enter) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+    }
+
+    private fun injectExternalVideoBridgeJs() {
+        val js = """
+            (function() {
+                if (window._ldExtInjected) return;
+                window._ldExtInjected = true;
+
+                function sendVtt(lang, txt) {
+                    if (txt && txt.indexOf('-->') !== -1 && window.LiveDubBridge) {
+                        window.LiveDubBridge.onVttCaptured(lang || 'auto', txt);
+                    }
+                }
+
+                // Hook fetch for .vtt subtitles
+                if (window.fetch) {
+                    var origFetch = window.fetch;
+                    window.fetch = function() {
+                        var args = arguments;
+                        var reqUrl = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
+                        return origFetch.apply(this, args).then(function(resp) {
+                            try {
+                                if (reqUrl && /\.vtt(\?|$)/i.test(reqUrl)) {
+                                    var lang = (reqUrl.match(/[\/_\-.](en|zh|zh-Hans|zh-CN|ja|ko|si)(?:[\/_\-.]|$)/i) || [])[1] || 'auto';
+                                    resp.clone().text().then(function(t) { sendVtt(lang, t); }).catch(function(){});
+                                }
+                            } catch(e) {}
+                            return resp;
+                        });
+                    };
+                }
+
+                // Hook XMLHttpRequest for .vtt subtitles
+                var origOpen = XMLHttpRequest.prototype.open;
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(m, u) {
+                    this._ldUrl = u || '';
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    var xhr = this;
+                    xhr.addEventListener('load', function() {
+                        try {
+                            if (xhr._ldUrl && /\.vtt(\?|$)/i.test(xhr._ldUrl) && typeof xhr.responseText === 'string') {
+                                var lang = (xhr._ldUrl.match(/[\/_\-.](en|zh|zh-Hans|zh-CN|ja|ko|si)(?:[\/_\-.]|$)/i) || [])[1] || 'auto';
+                                sendVtt(lang, xhr.responseText);
+                            }
+                        } catch(e) {}
+                    });
+                    return origSend.apply(this, arguments);
+                };
+
+                function sendMeta() {
+                    try {
+                        var og = document.querySelector('meta[property="og:image"]') || document.querySelector('meta[name="twitter:image"]');
+                        var v = document.querySelector('video');
+                        var thumb = (og && og.content) || (v && v.poster) || '';
+                        var t = (document.title || '').replace(/\s*-\s*bilibili.*$/i, '').trim();
+                        if (window.LiveDubBridge && window.LiveDubBridge.onMetaCaptured && (t || thumb)) {
+                            window.LiveDubBridge.onMetaCaptured(t, thumb);
+                        }
+                    } catch(e) {}
+                }
+                sendMeta();
+                setTimeout(sendMeta, 2500);
+
+                // Poll <video> src, <track> elements, and Bilibili CSS fullscreen state
+                var lastSrc = '';
+                var lastFs = false;
+                var fetchedTracks = {};
+                function reportFs(on) {
+                    if (on !== lastFs) {
+                        lastFs = on;
+                        if (window.LiveDubBridge && window.LiveDubBridge.onFullscreenChanged) {
+                            window.LiveDubBridge.onFullscreenChanged(on);
+                        }
+                    }
+                }
+                document.addEventListener('fullscreenchange', function() {
+                    reportFs(!!document.fullscreenElement);
+                });
+                document.addEventListener('webkitfullscreenchange', function() {
+                    reportFs(!!document.webkitFullscreenElement);
+                });
+                setInterval(function() {
+                    try {
+                        var biliFs = !!document.querySelector('.bpx-player-container[data-screen="full"], .bpx-player-container[data-screen="web"], .bpx-state-entered');
+                        if (biliFs || document.fullscreenElement) {
+                            reportFs(true);
+                        } else if (lastFs) {
+                            reportFs(false);
+                        }
+                        var v = document.querySelector('video');
+                        if (!v) return;
+                        var s = v.currentSrc || v.src || '';
+                        if (s && s !== lastSrc) {
+                            lastSrc = s;
+                            if (window.LiveDubBridge) window.LiveDubBridge.onVideoSrcChanged(s);
+                        }
+                        var tracks = v.querySelectorAll('track[src]');
+                        for (var i = 0; i < tracks.length; i++) {
+                            var tr = tracks[i];
+                            var tsrc = tr.src;
+                            if (tsrc && !fetchedTracks[tsrc]) {
+                                fetchedTracks[tsrc] = true;
+                                (function(url, lang) {
+                                    fetch(url).then(function(r) { return r.text(); })
+                                        .then(function(t) { sendVtt(lang, t); }).catch(function(){});
+                                })(tsrc, tr.srclang || tr.label || 'auto');
+                            }
+                        }
+                    } catch(e) {}
+                }, 1500);
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun makeCaptionDraggable(captionView: View) {
+        var startRawX = 0f
+        var startRawY = 0f
+        var initTransX = 0f
+        var initTransY = 0f
+        captionView.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    startRawX = event.rawX
+                    startRawY = event.rawY
+                    initTransX = v.translationX
+                    initTransY = v.translationY
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    v.translationX = initTransX + (event.rawX - startRawX)
+                    v.translationY = initTransY + (event.rawY - startRawY)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
     private fun injectCleanVideoPlayerJs() {
         val js = """
             (function() {
                 if (!document.getElementById('ld-clean-style')) {
                     var st = document.createElement('style');
                     st.id = 'ld-clean-style';
-                    st.textContent = 'ytm-mobile-topbar-renderer, ytm-related-chips-cloud-renderer, ytm-item-section-renderer, ytm-comments-entry-point-header-renderer, ytm-watch-next-secondary-results-renderer, .related-chips-slot-wrapper, .ytp-caption-window-container, .caption-window, .captions-text, ytm-caption-window-container { display: none !important; }';
+                    st.textContent = 'ytm-mobile-topbar-renderer, ytm-related-chips-cloud-renderer, ytm-item-section-renderer, ytm-comments-entry-point-header-renderer, ytm-watch-next-secondary-results-renderer, .related-chips-slot-wrapper { display: none !important; }';
                     document.head.appendChild(st);
                 }
             })();
@@ -961,7 +1284,7 @@ class MainActivity : AppCompatActivity() {
     private fun startDubbingForCurrentVideo() {
         val videoId = currentVideoId
         if (videoId == null) {
-            Toast.makeText(this, "Open or paste a YouTube video first", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Open or paste a YouTube, Bilibili, or IgniteDrama URL first", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -986,7 +1309,10 @@ class MainActivity : AppCompatActivity() {
                 authToken = token,
                 voice = voice,
                 lang = selectedLangCode,
-                targetLang = targetLang
+                targetLang = targetLang,
+                sourceUrl = currentSourceUrl,
+                vttText = lastCapturedVttText,
+                vttLang = lastCapturedVttLang
             )
             updateDubButton()
             handler.removeCallbacks(syncTicker)
@@ -1155,7 +1481,7 @@ class MainActivity : AppCompatActivity() {
                 val title = rawTitle.ifBlank { currentVideoTitle }
                 currentVideoTitle = title
                 if (sec > 0L) {
-                    historyManager.saveProgress(videoId, currentVideoUrl, title, sec)
+                    historyManager.saveProgress(videoId, currentVideoUrl, title, sec, currentVideoThumbUrl)
                     binding.tvResumeInfo.text =
                         "Saved: ${WatchHistoryManager.formatDuration(sec)}"
                 }
