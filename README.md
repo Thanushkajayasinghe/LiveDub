@@ -1,14 +1,16 @@
-# LiveDub — Live AI Dubbing & Subtitles for YouTube (Android)
+# LiveDub — Live AI Dubbing & Subtitles (Android)
 
-LiveDub translates and dubs non-English YouTube videos into **English** or **Sinhala** in real time with synced AI voices and subtitles.
+LiveDub translates and dubs non-English videos into **English** or **Sinhala** in real time with synced AI voices and subtitles across **YouTube**, **Bilibili** (`bilibili.com`, `bilibili.tv`, `b23.tv`), and **IgniteDrama** (`ignitedrama.com`).
 
 ## Features
-- **In-App YouTube Player:** Browse or paste any YouTube URL, or share directly from YouTube / Morphe YouTube.
+- **In-App Player (YouTube, Bilibili & IgniteDrama):** Browse or paste any supported URL (with a quick clear `✕` button and clickable Home shortcuts), or share directly from YouTube / Morphe YouTube. Includes YouTube **CC** toggle support, **draggable subtitles** (including fullscreen), video thumbnails in History/Home, opaque page backgrounds, and automatic playback stop when navigating back.
 - **Floating Bubble Mode:** Watch inside the official YouTube or Morphe YouTube app with a draggable floating control bar (`Start`/`Pause`, `-0.5s`/`+0.5s` sync nudge, `CC`, `Dub`, `More`, `✕`) and full-width fullscreen subtitles. Automatically switches to a vertical sidebar in landscape/fullscreen.
-- **Floating Quick Settings (`More`):** Switch **Caption Track**, **Language** (English / Sinhala), **Voice**, **Text Size** (`S / M / L / XL`), and **Boost** (`0–12 dB` dubbed voice clarity over YouTube background audio) right from the overlay.
-- **Auto Voice & Multi-Speaker Support:** Automatically picks male/female voices or lets you choose your preferred voice.
+- **Floating Quick Settings (`More`):** Switch **Caption Track**, **Language** (English / Sinhala), **Voice**, **Text Size** (`S / M / L / XL`), **Boost** (`0–12 dB` dubbed voice clarity over background audio), or tap **Paste URL** to load the exact video URL directly.
+- **ONNX Voice-Gender Detection & Emotion Prosody:** Uses a quantized INT8 ONNX model (`Common-Voice-Gender-Detection-ONNX`, auto-cached in `cache/_models/`) with pitch (`F0`) fallback and emotion tuning (`neutral`, `angry`, `happy`, `sad`, `whisper`). Supports **`Auto` (Multi-Voice)**, **`Andrew & Ava (All Male/Female)`** (`auto_pair`), and individual voices including **`Aria (US Female)`**.
+- **Smart Subtitle Gap-Filler:** Automatically detects missing `>= 5s` gaps in sparse/user-uploaded subtitle tracks and transcribes/dubs them ahead of playback (120s lookahead) using Gemini Audio AI — without adding extra calls on videos with complete subtitles.
+- **Local Audio Window Cache:** Caches a 60s mono audio window locally per video so sequential batches and gap-fills slice in `~0.08s` instead of re-seeking remote streams every batch, plus a bounded HTTP Range proxy for Bilibili CDNs.
 - **Multi-Key Gemini Rotation & Local AI Fallback:** Supports comma-separated Gemini API keys (`key1,key2,...`) with automatic `gemini-3.5-flash-lite` → `gemini-3.6-flash` → local Ollama (`translategemma:4b`) → Google Translate fallback.
-- **Captionless Video Fallback:** Uses `yt-dlp` + `ffmpeg` + Gemini audio transcription when a video has no captions.
+- **Captionless Video Fallback:** Uses `yt-dlp` + `ffmpeg` + Gemini audio transcription when a video has no captions (including Bilibili), plus WebView VTT subtitle capture for IgniteDrama.
 - **Watch History, Wishlist & Auto-Resume:** Saves playback position automatically and lets you bookmark videos for later.
 
 ---
@@ -40,6 +42,12 @@ LiveDub translates and dubs non-English YouTube videos into **English** or **Sin
    DUB_AUTH_TOKEN=
    HOST=0.0.0.0
    PORT=7878
+   # Optional tuning (defaults shown):
+   # GENDER_FEMALE_MARGIN=0.0
+   # AUDIO_WINDOW_SECONDS=60.0
+   # GAP_FILL_ENABLED=true
+   # GAP_FILL_MIN_SECONDS=5.0
+   # GAP_FILL_MAX_SECONDS=30.0
    ```
 
 3. **Build and start the Docker container:**
@@ -51,10 +59,12 @@ LiveDub translates and dubs non-English YouTube videos into **English** or **Sin
      --network host \
      --env-file "$(pwd)/.env" \
      -e PORT=7878 \
+     -e TZ=Asia/Colombo \
      -v "$(pwd)/cache:/tmp/livedub_cache" \
      --restart unless-stopped \
      livedub
    ```
+   *(The first time `auto` / `auto_pair` runs, the ~95 MB quantized ONNX gender model is downloaded automatically into `cache/_models/` and reused across restarts.)*
 
 4. **Verify the server is running:**
    ```bash
@@ -117,7 +127,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## 4. How to Use
 
-- **In-App Mode:** Open or paste a YouTube link in LiveDub and tap **Start Dubbing**.
+- **In-App Mode:** Open or paste a YouTube, Bilibili, or IgniteDrama link in LiveDub and tap **Start Dubbing**. You can drag the in-app subtitle box anywhere on screen (including in fullscreen).
 - **Floating Bubble Mode:**
   1. Tap **Bubble** in LiveDub (grant **Display over other apps** and **Notification Access → LiveDub Media Sync** when prompted).
   2. Open **YouTube** or **Morphe YouTube** and play any video.
