@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedLangCode: String? = null
 
     private var customFullscreenView: View? = null
+    private var isExternalAppFullscreen: Boolean = false
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var lastBackPressedMs: Long = 0L
 
@@ -196,6 +197,7 @@ class MainActivity : AppCompatActivity() {
 
         setupWebView()
         setupControls()
+        setupExternalControls()
         setupBackNavigation()
 
         val sharedUrl = extractSharedUrl(intent)
@@ -303,6 +305,9 @@ class MainActivity : AppCompatActivity() {
                 binding.bottomCard.visibility = View.GONE
                 binding.fullscreenContainer.addView(view, 0)
                 binding.fullscreenContainer.visibility = View.VISIBLE
+                val isExtFs = WatchHistoryManager.isExternalVideoUrl(currentVideoUrl)
+                binding.layoutExternalFsControls.visibility = if (isExtFs) View.VISIBLE else View.GONE
+                binding.layoutExternalFsControls.bringToFront()
                 binding.tvVideoCaptionFs.bringToFront()
                 setFullscreenSystemUi(true)
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -312,6 +317,7 @@ class MainActivity : AppCompatActivity() {
                 setFullscreenSystemUi(false)
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 binding.fullscreenContainer.visibility = View.GONE
+                binding.layoutExternalFsControls.visibility = View.GONE
                 customFullscreenView?.let { binding.fullscreenContainer.removeView(it) }
                 customFullscreenView = null
                 customViewCallback?.onCustomViewHidden()
@@ -474,6 +480,7 @@ class MainActivity : AppCompatActivity() {
             updateTargetLangButtons()
             Toast.makeText(this, "Dubbing language: Sinhala (Spoken)", Toast.LENGTH_SHORT).show()
         }
+        binding.cardEngineStatus.setOnClickListener { refreshEngineStatus() }
         binding.btnSaveSettings.setOnClickListener {
             historyManager.saveServerUrl(binding.etSettingsServerUrl.text.toString())
             historyManager.saveAuthToken(binding.etSettingsToken.text.toString())
@@ -579,6 +586,10 @@ class MainActivity : AppCompatActivity() {
                     binding.webView.webChromeClient?.onHideCustomView()
                     return
                 }
+                if (isExternalAppFullscreen) {
+                    toggleExternalFullscreen()
+                    return
+                }
                 if (binding.historyPage.visibility == View.VISIBLE) {
                     binding.historyPage.visibility = View.GONE
                     setActiveNavTab(binding.btnHome)
@@ -669,6 +680,7 @@ class MainActivity : AppCompatActivity() {
         binding.etSettingsToken.setText(historyManager.getAuthToken())
         updateCacheSizeLabel()
         binding.settingsPage.visibility = View.VISIBLE
+        refreshEngineStatus()
         binding.settingsPage.bringToFront()
     }
 
@@ -981,6 +993,7 @@ class MainActivity : AppCompatActivity() {
             binding.wishlistPage.visibility = View.GONE
             binding.settingsPage.visibility = View.GONE
             showEmptyState(false)
+            updateExternalControlsVisibility(true)
             binding.webView.loadUrl(loadUrl)
             return
         }
@@ -992,6 +1005,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         currentSourceUrl = null
+        updateExternalControlsVisibility(false)
         lastCapturedVttText = null
         lastCapturedVttLang = "auto"
         lastExternalVideoSrc = ""
@@ -1608,6 +1622,260 @@ class MainActivity : AppCompatActivity() {
         val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
         val regex = Regex("https?://\\S+")
         return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '"', '\'')
+    }
+
+    private fun setupExternalControls() {
+        binding.btnExtBack10.setOnClickListener { seekExternalVideoBy(-10.0) }
+        binding.btnExtBack5.setOnClickListener { seekExternalVideoBy(-5.0) }
+        binding.btnExtFwd10.setOnClickListener { seekExternalVideoBy(10.0) }
+        binding.btnExtFullscreen.setOnClickListener { toggleExternalFullscreen() }
+
+        binding.btnExtFsBack10.setOnClickListener { seekExternalVideoBy(-10.0) }
+        binding.btnExtFsBack5.setOnClickListener { seekExternalVideoBy(-5.0) }
+        binding.btnExtFsFwd10.setOnClickListener { seekExternalVideoBy(10.0) }
+        binding.btnExtFsExit.setOnClickListener { toggleExternalFullscreen() }
+
+        makeBarDraggable(
+            binding.layoutExternalControls,
+            binding.btnExtBack10,
+            binding.btnExtBack5,
+            binding.btnExtFwd10,
+            binding.btnExtFullscreen
+        )
+        makeBarDraggable(
+            binding.layoutExternalFsControls,
+            binding.btnExtFsBack10,
+            binding.btnExtFsBack5,
+            binding.btnExtFsFwd10,
+            binding.btnExtFsExit
+        )
+
+        // Double-tap on non-YouTube player: left=-10s, center=fullscreen, right=+10s
+        val doubleTapDetector = android.view.GestureDetector(
+            this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                    if (!WatchHistoryManager.isExternalVideoUrl(currentVideoUrl)) return false
+                    val w = binding.webView.width.coerceAtLeast(1)
+                    val ratio = e.x / w.toFloat()
+                    when {
+                        ratio < 0.35f -> seekExternalVideoBy(-10.0)
+                        ratio > 0.65f -> seekExternalVideoBy(10.0)
+                        else -> toggleExternalFullscreen()
+                    }
+                    return false
+                }
+            }
+        )
+        binding.webView.setOnTouchListener { _, event ->
+            if (WatchHistoryManager.isExternalVideoUrl(currentVideoUrl)) {
+                doubleTapDetector.onTouchEvent(event)
+            }
+            false
+        }
+    }
+
+    private fun makeBarDraggable(bar: View, vararg touchTargets: View) {
+        val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startTx = 0f
+        var startTy = 0f
+        var dragging = false
+        val listener = View.OnTouchListener { _, event ->
+            val parent = bar.parent as? View ?: return@OnTouchListener false
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startTx = bar.translationX
+                    startTy = bar.translationY
+                    dragging = false
+                    false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val maxLeft = -bar.left.toFloat()
+                        val maxRight = (parent.width - bar.right).toFloat().coerceAtLeast(maxLeft)
+                        val maxTop = -bar.top.toFloat()
+                        val maxBottom = (parent.height - bar.bottom).toFloat().coerceAtLeast(maxTop)
+                        bar.translationX = (startTx + dx).coerceIn(maxLeft, maxRight)
+                        bar.translationY = (startTy + dy).coerceIn(maxTop, maxBottom)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        dragging = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    false
+                }
+                else -> false
+            }
+        }
+        bar.setOnTouchListener(listener)
+        touchTargets.forEach { it.setOnTouchListener(listener) }
+    }
+
+    private fun updateExternalControlsVisibility(isExternal: Boolean) {
+        if (!isExternal && isExternalAppFullscreen) {
+            setExternalAppFullscreen(false)
+        }
+        binding.layoutExternalControls.visibility = if (isExternal) View.VISIBLE else View.GONE
+        if (!isExternal) {
+            binding.layoutExternalFsControls.visibility = View.GONE
+        }
+    }
+
+    private fun seekExternalVideoBy(deltaSec: Double) {
+        val js = """
+            (function() {
+              var vids = document.querySelectorAll('video');
+              var v = null;
+              for (var i = 0; i < vids.length; i++) {
+                if (vids[i].readyState >= 1 || !isNaN(vids[i].duration)) { v = vids[i]; break; }
+              }
+              if (!v && vids.length > 0) v = vids[0];
+              if (!v) return false;
+              var maxT = isFinite(v.duration) && v.duration > 0 ? v.duration : 1e9;
+              v.currentTime = Math.max(0, Math.min(maxT, (v.currentTime || 0) + ($deltaSec)));
+              return true;
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    private fun setExternalAppFullscreen(enable: Boolean) {
+        isExternalAppFullscreen = enable
+        val lp = binding.videoContainer.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+        val d = resources.displayMetrics.density
+        if (enable) {
+            binding.topBar.visibility = View.GONE
+            binding.bottomCard.visibility = View.GONE
+            lp?.setMargins(0, 0, 0, 0)
+            binding.videoContainer.layoutParams = lp
+            binding.btnExtFullscreen.text = "✕"
+            binding.btnExtFullscreen.setTextColor(0xFFFCA5A5.toInt())
+            setFullscreenSystemUi(true)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            // Break out of any parent transform/overflow/z-index stacking context (e.g. Bilibili)
+            val enterJs = """
+                (function() {
+                  var old = document.getElementById('ld-app-fs-style');
+                  if (old) old.remove();
+                  var st = document.createElement('style');
+                  st.id = 'ld-app-fs-style';
+                  st.textContent = [
+                    'html, body { background: #000 !important; overflow: hidden !important; margin: 0 !important; padding: 0 !important; }',
+                    '.ld-fs-ancestor { position: static !important; transform: none !important; filter: none !important; perspective: none !important; contain: none !important; overflow: visible !important; z-index: auto !important; }',
+                    '.ld-fs-hide { display: none !important; }',
+                    '.ld-fs-video { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; background: #000 !important; z-index: 2147483647 !important; margin: 0 !important; padding: 0 !important; }'
+                  ].join('\n');
+                  document.head.appendChild(st);
+                  var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                  var v = vids.find(function(x){ return !x.paused && x.readyState >= 1; })
+                       || vids.find(function(x){ return x.readyState >= 1 && x.clientWidth > 100; })
+                       || vids[0];
+                  if (!v) return;
+                  v.classList.add('ld-fs-video');
+                  var el = v.parentElement;
+                  while (el && el !== document.documentElement) {
+                    el.classList.add('ld-fs-ancestor');
+                    el = el.parentElement;
+                  }
+                  var hideSel = 'header, #biliMainHeader, .bili-header, .international-header, .bpx-player-control-wrap, .bpx-player-sending-bar, .right-container, .playlist-container, .recommend-list-v1, .comment, footer, nav';
+                  document.querySelectorAll(hideSel).forEach(function(n) {
+                    if (!n.contains(v)) n.classList.add('ld-fs-hide');
+                  });
+                })();
+            """.trimIndent()
+            binding.webView.evaluateJavascript(enterJs, null)
+        } else {
+            binding.topBar.visibility = View.VISIBLE
+            binding.bottomCard.visibility = View.VISIBLE
+            val mh = (10 * d).toInt()
+            lp?.setMargins(mh, 0, mh, mh)
+            binding.videoContainer.layoutParams = lp
+            binding.btnExtFullscreen.text = "⛶"
+            binding.btnExtFullscreen.setTextColor(0xFFFFFFFF.toInt())
+            setFullscreenSystemUi(false)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val exitJs = """
+                (function() {
+                  var st = document.getElementById('ld-app-fs-style');
+                  if (st) st.remove();
+                  document.querySelectorAll('.ld-fs-video').forEach(function(x){ x.classList.remove('ld-fs-video'); });
+                  document.querySelectorAll('.ld-fs-ancestor').forEach(function(x){ x.classList.remove('ld-fs-ancestor'); });
+                  document.querySelectorAll('.ld-fs-hide').forEach(function(x){ x.classList.remove('ld-fs-hide'); });
+                })();
+            """.trimIndent()
+            binding.webView.evaluateJavascript(exitJs, null)
+        }
+    }
+
+    private fun toggleExternalFullscreen() {
+        if (customFullscreenView != null) {
+            binding.webView.webChromeClient?.onHideCustomView()
+            return
+        }
+        setExternalAppFullscreen(!isExternalAppFullscreen)
+    }
+
+    private fun refreshEngineStatus() {
+        val baseUrl = historyManager.getServerUrl(getString(R.string.default_server_url)).trimEnd('/')
+        val token = historyManager.getAuthToken()
+        binding.tvEngineStatus.text = "Checking server..."
+        kotlin.concurrent.thread {
+            try {
+                val url = java.net.URL("$baseUrl/api/status")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    if (token.isNotEmpty()) setRequestProperty("X-Dub-Token", token)
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().readText()
+                } else {
+                    conn.disconnect()
+                    runOnUiThread { binding.tvEngineStatus.text = "Server returned HTTP $code" }
+                    return@thread
+                }
+                conn.disconnect()
+                val obj = org.json.JSONObject(body)
+                val engine = obj.optString("active_engine", "Unknown")
+                val keys = obj.optInt("gemini_keys", 0)
+                val cd = if (obj.optBoolean("gemini_in_cooldown", false)) " (cooldown)" else ""
+                val wh = if (obj.optBoolean("whisper_enabled", false)) {
+                    val m = obj.optString("whisper_model", "small")
+                    val st = if (obj.optBoolean("whisper_loaded", false)) "loaded"
+                        else if (obj.optBoolean("whisper_failed", false)) "unavailable"
+                        else "standby"
+                    "$m ($st)"
+                } else "off"
+                val onnx = if (obj.optBoolean("onnx_loaded", false)) "loaded"
+                    else if (obj.optBoolean("onnx_cached", false)) "cached"
+                    else "pending"
+                val cookies = if (obj.optBoolean("cookies_present", false)) "OK" else "not set"
+                val text = "Active: $engine\nGemini keys: $keys$cd • Whisper: $wh\nONNX gender: $onnx • Cookies: $cookies"
+                runOnUiThread { binding.tvEngineStatus.text = text }
+            } catch (e: Exception) {
+                runOnUiThread { binding.tvEngineStatus.text = "Unreachable: ${e.message ?: "error"}" }
+            }
+        }
     }
 
     private fun unquoteJsResult(raw: String?): String? {

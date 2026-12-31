@@ -93,6 +93,7 @@ class DubSyncEngine(
     private var lastTickTimeSec: Double = -1.0
     private var lastFetchFromSec: Double = -100.0
     private var lastCleanupSec: Double = 0.0
+    private var waitingForDubAudio: Boolean = false
 
     fun start(
         videoId: String,
@@ -268,15 +269,30 @@ class DubSyncEngine(
             candidate.duration.coerceAtLeast(1.0)
         }
 
-        if (!mixer.dubVoiceEnabled || candidate.audioUrl.isBlank()) {
+        if (!mixer.dubVoiceEnabled) {
             triggeredCueIds.add(candidate.index)
             shownSubIds.add(candidate.index)
             mixer.playClip(File(""), candidate.textEn, candidate.textSrc, maxWindowSec, playbackRate)
             return
         }
 
-        val mp3File = getLocalMp3File(currentVideoId, currentVoice, candidate.index)
+        if (candidate.audioUrl.isBlank()) {
+            if (!waitingForDubAudio) {
+                waitingForDubAudio = true
+                onStatus("Please wait, loading dubbing...")
+            }
+            triggeredCueIds.add(candidate.index)
+            shownSubIds.add(candidate.index)
+            mixer.playClip(File(""), candidate.textEn, candidate.textSrc, maxWindowSec, playbackRate)
+            return
+        }
+
+        val mp3File = getLocalMp3File(currentVideoId, currentVoice, candidate.index, candidate.audioUrl)
         if (!mp3File.exists() || mp3File.length() == 0L) {
+            if (!waitingForDubAudio) {
+                waitingForDubAudio = true
+                onStatus("Please wait, loading dubbing...")
+            }
             // Show subtitle immediately even if MP3 is still finishing download
             if (shownSubIds.add(candidate.index)) {
                 mixer.showSubtitleOnly(candidate.textEn, candidate.textSrc, maxWindowSec, playbackRate)
@@ -284,12 +300,16 @@ class DubSyncEngine(
             return
         }
 
+        if (waitingForDubAudio) {
+            waitingForDubAudio = false
+            onStatus("Dubbing ready")
+        }
         triggeredCueIds.add(candidate.index)
         shownSubIds.add(candidate.index)
         mixer.playClip(mp3File, candidate.textEn, candidate.textSrc, maxWindowSec, playbackRate)
 
         if (nextCue != null && nextCue.audioUrl.isNotBlank()) {
-            val nextFile = getLocalMp3File(currentVideoId, currentVoice, nextCue.index)
+            val nextFile = getLocalMp3File(currentVideoId, currentVoice, nextCue.index, nextCue.audioUrl)
             if (nextFile.exists() && nextFile.length() > 0L) {
                 mixer.prePrepareClip(nextFile)
             }
@@ -302,7 +322,7 @@ class DubSyncEngine(
         for (cue in cueMap.values) {
             if (cue.start >= currentSec && cue.start <= targetUntil + 5.0) {
                 val ready = !mixer.dubVoiceEnabled || cue.audioUrl.isBlank() ||
-                    getLocalMp3File(currentVideoId, currentVoice, cue.index).let {
+                    getLocalMp3File(currentVideoId, currentVoice, cue.index, cue.audioUrl).let {
                         it.exists() && it.length() > 0L
                     }
                 if (ready && cue.start + cue.duration > maxReadyTime) {
@@ -387,6 +407,12 @@ class DubSyncEngine(
         call.execute().use { resp ->
             if (!resp.isSuccessful || gen != sessionGeneration.get()) return
             val root = JSONObject(resp.body?.string() ?: "{}")
+            val statusHint = root.optString("status_hint", "")
+            if (statusHint == "quota_cooldown") {
+                withContext(Dispatchers.Main) {
+                    if (gen == sessionGeneration.get()) onStatus("Gemini quota reached — retrying...")
+                }
+            }
             val arr = root.optJSONArray("cues") ?: return
             for (i in 0 until arr.length()) {
                 if (gen != sessionGeneration.get()) return
@@ -417,12 +443,19 @@ class DubSyncEngine(
     }
 
     private fun preloadMp3WithRetry(cue: DubCue, gen: Int) {
-        val outFile = getLocalMp3File(currentVideoId, currentVoice, cue.index)
+        val outFile = getLocalMp3File(currentVideoId, currentVoice, cue.index, cue.audioUrl)
         if (outFile.exists() && outFile.length() > 0L) return
         if (!downloadingSet.add(cue.index)) return
 
         try {
-            outFile.parentFile?.mkdirs()
+            val dir = outFile.parentFile
+            dir?.mkdirs()
+            // Remove older versions of the same cue index so stale MP3s don't pile up
+            dir?.listFiles()?.forEach { f ->
+                if (f != outFile && f.name.endsWith(".mp3") && (f.name == "${cue.index}.mp3" || f.name.startsWith("${cue.index}_"))) {
+                    f.delete()
+                }
+            }
             val fullUrl = "$currentServerUrl${cue.audioUrl}"
             for (attempt in 1..2) {
                 if (gen != sessionGeneration.get()) return
@@ -460,7 +493,7 @@ class DubSyncEngine(
         val expired = cueMap.values.filter { it.start + it.duration < cutoffSec }
         for (cue in expired) {
             cueMap.remove(cue.index)
-            val f = getLocalMp3File(currentVideoId, currentVoice, cue.index)
+            val f = getLocalMp3File(currentVideoId, currentVoice, cue.index, cue.audioUrl)
             if (f.exists()) f.delete()
         }
     }
@@ -496,9 +529,11 @@ class DubSyncEngine(
         }
     }
 
-    private fun getLocalMp3File(videoId: String, voice: String, index: Int): File {
+    private fun getLocalMp3File(videoId: String, voice: String, index: Int, audioUrl: String = ""): File {
         val langTag = if (currentLang.isNullOrBlank()) currentTargetLang else "${currentTargetLang}_${currentLang}"
-        return File(context.cacheDir, "dub_audio/$videoId/${voice}_$langTag/$index.mp3")
+        val ver = Regex("[?&]v=([0-9A-Za-z]+)").find(audioUrl)?.groupValues?.getOrNull(1)
+        val fileName = if (!ver.isNullOrBlank()) "${index}_${ver}.mp3" else "$index.mp3"
+        return File(context.cacheDir, "dub_audio/$videoId/${voice}_$langTag/$fileName")
     }
 
     fun fetchVoices(serverUrl: String, authToken: String, callback: (List<VoiceOption>) -> Unit) {

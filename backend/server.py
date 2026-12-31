@@ -66,8 +66,9 @@ INITIAL_BATCH_SIZE = 8
 LOOKAHEAD_SECONDS = 180.0
 MIN_LOOKAHEAD_CUES = 15
 MAX_LOOKAHEAD_CUES = 100
-AUDIO_CHUNK_SECONDS = 30.0
+AUDIO_CHUNK_SECONDS = 45.0
 INITIAL_AUDIO_CHUNK_SECONDS = 30.0
+AUDIO_CHUNK_OVERLAP_SECONDS = 2.5
 
 _GEMINI_KEY_COOLDOWNS: Dict[tuple, float] = {}
 _GEMINI_CLIENTS: Dict[str, genai.Client] = {}
@@ -162,6 +163,10 @@ def _has_sinhala(text: str) -> bool:
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af" for ch in text)
 
+
+def _has_non_latin(text: str) -> bool:
+    return any(ch.isalpha() and ord(ch) > 0x024F for ch in text)
+
 EMOTION_PROSODY = {
     "angry": ("+14%", "+6Hz", "+20%"),
     "happy": ("+10%", "+10Hz", "+5%"),
@@ -181,6 +186,7 @@ class CueItem:
     speaker_id: str = "S1"
     gender: str = "male"
     emotion: str = "neutral"
+    audio_analyzed: bool = False
     rendered_voices: set = field(default_factory=set)
 
 
@@ -648,74 +654,219 @@ def _extract_audio_slice_mp3(
         raise RuntimeError(f"ffmpeg audio extraction failed: {last_err}")
 
 
+WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "true").lower() in ("1", "true", "yes")
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "zh")
+_WHISPER_INSTANCE = None
+_WHISPER_FAILED = False
+
+
+def _get_whisper_model():
+    global _WHISPER_INSTANCE, _WHISPER_FAILED
+    if not WHISPER_ENABLED or _WHISPER_FAILED:
+        return None
+    if _WHISPER_INSTANCE is not None:
+        return _WHISPER_INSTANCE
+    try:
+        from faster_whisper import WhisperModel
+        dl_dir = CACHE_DIR / "_models" / "whisper"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("Loading local faster-whisper model '%s' (int8, cpu)...", WHISPER_MODEL)
+        _WHISPER_INSTANCE = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            download_root=str(dl_dir),
+        )
+        logger.info("Local faster-whisper model '%s' ready", WHISPER_MODEL)
+        return _WHISPER_INSTANCE
+    except Exception as exc:
+        logger.warning("Local faster-whisper unavailable (%s)", exc)
+        _WHISPER_FAILED = True
+        return None
+
+
+def _run_whisper_on_mp3_bytes(audio_bytes: bytes) -> List[dict]:
+    model = _get_whisper_model()
+    if model is None:
+        raise RuntimeError("faster-whisper is not available")
+    tmp_path = CACHE_DIR / f"_wh_{os.getpid()}_{time.monotonic_ns()}.mp3"
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path.write_bytes(audio_bytes)
+    try:
+        lang = WHISPER_LANGUAGE.strip() or None
+        segments, _ = model.transcribe(
+            str(tmp_path),
+            language=lang,
+            vad_filter=True,
+            beam_size=1,
+        )
+        items = []
+        for seg in segments:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            items.append({
+                "s": float(seg.start),
+                "d": max(1.0, float(seg.end) - float(seg.start)),
+                "src": txt,
+            })
+        return items
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 async def transcribe_audio_chunk_with_gemini(
-    session: VideoSession, start_sec: float, duration_sec: float = AUDIO_CHUNK_SECONDS
+    session: VideoSession,
+    start_sec: float,
+    duration_sec: float = AUDIO_CHUNK_SECONDS,
+    is_gap_fill: bool = False,
 ) -> int:
-    if not GEMINI_API_KEYS:
+    if not GEMINI_API_KEYS and not WHISPER_ENABLED:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
     audio_bytes = await asyncio.to_thread(
         _extract_audio_bytes_cached, session, start_sec, duration_sec
     )
 
-    target_desc = _spoken_target_instruction(session.target_lang)
+    used_whisper = False
+    parsed: List[dict] = []
+    if _gemini_in_cooldown() or not GEMINI_API_KEYS:
+        if WHISPER_ENABLED and _get_whisper_model() is not None:
+            logger.info("Gemini in cooldown — using local faster-whisper for %.1f+%.1fs", start_sec, duration_sec)
+            parsed = await asyncio.to_thread(_run_whisper_on_mp3_bytes, audio_bytes)
+            used_whisper = True
+        else:
+            raise RuntimeError("All Gemini API keys and models are in quota cooldown")
+    else:
+        target_desc = _spoken_target_instruction(session.target_lang)
+        out_key = "si" if session.target_lang == "si" else "en"
+        if is_gap_fill:
+            prompt = (
+                "This short clip fills a gap between existing subtitles in a video. "
+                "ONLY transcribe CLEAR, meaningful spoken sentences (real dialogue). "
+                "IGNORE grunts, sighs, breathing, laughter, 'ah', 'humph', 'hmm', 'uh', 'oh', music, and sound effects. "
+                "If there is no clear spoken sentence, return [].\n"
+                "Return ONLY a JSON array of objects with keys:\n"
+                "- 's': start offset in seconds from the beginning of this clip (number)\n"
+                "- 'd': duration in seconds (number)\n"
+                "- 'src': original spoken text (string)\n"
+                f"- '{out_key}': concise, natural {target_desc} translation fitting within 'd' seconds (string)\n"
+                "- 'speaker': consistent speaker ID within this clip ('S1', 'S2', ...)\n"
+                "- 'gender': strictly 'male' or 'female' based on the voice you hear\n"
+                "- 'emotion': one of 'neutral', 'angry', 'happy', 'sad', 'whisper'\n"
+            )
+        else:
+            prompt = (
+                "This clip is from a Chinese AI drama / donghua (Mandarin dialogue, cultivation/martial arts/system "
+                "terms, fast exchanges, possibly over loud BGM or fighting SFX). "
+                "Transcribe EVERY spoken line — do NOT skip short exclamations, warnings, or overlapping speech.\n"
+                "Return ONLY a JSON array of objects with keys:\n"
+                "- 's': start offset in seconds from the beginning of this clip (number)\n"
+                "- 'd': duration in seconds (number)\n"
+                "- 'src': original spoken Chinese text (string)\n"
+                f"- '{out_key}': concise, natural {target_desc} translation fitting within 'd' seconds (string)\n"
+                "- 'speaker': consistent speaker ID within this clip ('S1', 'S2', ...)\n"
+                "- 'gender': strictly 'male' or 'female' based on the voice you hear\n"
+                "- 'emotion': one of 'neutral', 'angry', 'happy', 'sad', 'whisper'\n"
+                "If there is truly no speech (only music/silence), return []."
+            )
+
+        def _call(client, model_name):
+            return client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+
+        try:
+            response = await _call_gemini_with_retry(_call)
+            parsed = _parse_gemini_json_list(response.text or "[]")
+        except Exception as exc:
+            if WHISPER_ENABLED and _get_whisper_model() is not None:
+                logger.warning("Gemini audio failed (%s) — falling back to local faster-whisper", exc)
+                parsed = await asyncio.to_thread(_run_whisper_on_mp3_bytes, audio_bytes)
+                used_whisper = True
+            else:
+                raise
+
     out_key = "si" if session.target_lang == "si" else "en"
-    prompt = (
-        "Listen to this audio clip and transcribe spoken dialogue into timed segments. "
-        "Return ONLY a JSON array of objects with keys:\n"
-        "- 's': start offset in seconds from the beginning of this clip (number)\n"
-        "- 'd': duration in seconds (number)\n"
-        "- 'src': original spoken language text (string)\n"
-        f"- '{out_key}': concise, {target_desc} translation (string)\n"
-        "If there is no speech (only music/silence), return []."
-    )
-
-    def _call(client, model_name):
-        return client.models.generate_content(
-            model=model_name,
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
-
-    response = await _call_gemini_with_retry(_call)
-    parsed = _parse_gemini_json_list(response.text or "[]")
-
     added = 0
+    new_cues: List[CueItem] = []
     for item in parsed:
         if not isinstance(item, dict):
             continue
-        en = str(item.get(out_key) or item.get("en") or "").strip()
-        src = str(item.get("src", "")).strip() or en
-        if not en:
-            continue
+        src = str(item.get("src", "")).strip()
+        en = str(item.get(out_key) or item.get("en") or item.get("text") or "").strip()
+        if used_whisper:
+            if not src:
+                continue
+        else:
+            src = src or en
+            if not en:
+                continue
+        if is_gap_fill:
+            # Skip non-dialogue filler grunts/interjections that pollute pauses between subtitles
+            clean_src = re.sub(r"[\s.,!?。，！？…\"'“”‘’]+", "", src).lower()
+            clean_en = re.sub(r"[\s.,!?…\"'“”‘’]+", "", en).lower()
+            filler_set = {"ah", "oh", "uh", "um", "hm", "hmm", "humph", "huh", "eh", "ha", "haah", "啊", "哼", "恩", "嗯", "哦", "呃", "唉", "哎", "嘶", "哈"}
+            if clean_src in filler_set or clean_en in filler_set:
+                continue
         rel_s = float(item.get("s", 0.0))
         if rel_s < 0.0 or rel_s > duration_sec + 1.0:
             continue
         abs_start = start_sec + rel_s
-        # Avoid duplicate cues if overlapping with an already-transcribed region
+        # Avoid duplicate cues when overlapping with the previous chunk
         if any(abs(existing.start - abs_start) < 0.8 for existing in session.cues):
             continue
         dur = max(1.0, float(item.get("d", 2.5)))
+        emo = str(item.get("emotion", "neutral")).strip().lower()
         cue = CueItem(
             index=session.next_cue_index,
             start=abs_start,
             duration=dur,
             source_text=src,
-            english_text=en,
+            english_text=None if used_whisper else en,
+            speaker_id=str(item.get("speaker", "S1")).strip() or "S1",
+            gender=str(item.get("gender", "male")).strip().lower(),
+            emotion=emo if emo in EMOTION_PROSODY else "neutral",
+            audio_analyzed=True,
         )
         session.next_cue_index += 1
         session.cues.append(cue)
+        new_cues.append(cue)
         added += 1
+
+    # Translate whisper-transcribed lines via existing fallback chain (Ollama / Google Translate)
+    if used_whisper and new_cues:
+        translated = await asyncio.to_thread(
+            _fallback_translate_sync, [c.source_text for c in new_cues], session.target_lang
+        )
+        for cue, tr in zip(new_cues, translated):
+            cue.english_text = (tr or "").strip() or None
+
+    # Refine gender/emotion locally with ONNX right away so we never need a 2nd Gemini audio call
+    if new_cues:
+        try:
+            await asyncio.to_thread(
+                _refine_gender_and_emotion_from_audio, audio_bytes, start_sec, new_cues
+            )
+        except Exception as exc:
+            logger.debug("Inline ONNX gender refinement skipped: %s", exc)
+    else:
+        logger.info("Audio chunk %.1f+%.1fs returned 0 spoken cues", start_sec, duration_sec)
 
     # Sort chronologically for playback without ever mutating existing cue.index values
     session.cues.sort(key=lambda c: c.start)
-    session.transcribed_ranges.append((start_sec, start_sec + duration_sec))
+    # Leave a small overlap so lines crossing chunk boundaries are not clipped
+    covered_end = start_sec + max(1.0, duration_sec - (AUDIO_CHUNK_OVERLAP_SECONDS if duration_sec >= 15.0 else 0.0))
+    session.transcribed_ranges.append((start_sec, covered_end))
     session.transcribed_until = max(session.transcribed_until, start_sec + duration_sec)
     return added
 
@@ -761,6 +912,7 @@ def save_session_to_disk(session: VideoSession):
                     "sp": c.speaker_id,
                     "g": c.gender,
                     "em": c.emotion,
+                    "aa": c.audio_analyzed,
                 }
                 for c in session.cues
             ],
@@ -799,6 +951,7 @@ def load_session_from_disk(
                     speaker_id=str(item.get("sp", "S1")),
                     gender=str(item.get("g", "male")),
                     emotion=str(item.get("em", "neutral")),
+                    audio_analyzed=bool(item.get("aa", False)),
                 )
             )
         if not cues:
@@ -1239,9 +1392,9 @@ async def translate_batch_with_gemini(
                     except Exception:
                         out[idx] = out[idx] or c.source_text
         elif target_lang == "en":
-            # Fix any missed or still-CJK lines so raw Chinese never leaks into English subtitles
+            # Fix any missed or still-non-Latin lines (Chinese, Hindi, Arabic, etc.)
             for idx, c in enumerate(cues_batch):
-                if not out[idx] or (_has_cjk(c.source_text) and _has_cjk(out[idx])):
+                if not out[idx] or (_has_non_latin(c.source_text) and _has_non_latin(out[idx])):
                     try:
                         fixed = await asyncio.to_thread(_gtx_translate, c.source_text, "en")
                         out[idx] = fixed.strip() or out[idx] or c.source_text
@@ -1653,7 +1806,7 @@ async def analyze_and_translate_with_audio(
                     val = await asyncio.to_thread(_gtx_translate, c.source_text, "si")
                 except Exception:
                     pass
-            elif session.target_lang == "en" and (not val or (_has_cjk(c.source_text) and _has_cjk(val))):
+            elif session.target_lang == "en" and (not val or (_has_non_latin(c.source_text) and _has_non_latin(val))):
                 try:
                     fixed = await asyncio.to_thread(_gtx_translate, c.source_text, "en")
                     val = fixed.strip() or val
@@ -1677,7 +1830,7 @@ def _needs_translation(cue: CueItem, target_lang: str) -> bool:
     txt = cue.english_text
     if txt is None or not txt.strip():
         return True
-    if target_lang == "en" and _has_cjk(cue.source_text) and _has_cjk(txt):
+    if target_lang == "en" and _has_non_latin(cue.source_text) and _has_non_latin(txt):
         return True
     return False
 
@@ -1698,7 +1851,8 @@ async def process_cue_range(
     if voice in ("auto", "auto_pair") and not fast_only:
         needs_analysis = [
             c for c in slice_cues
-            if _needs_translation(c, session.target_lang) or voice not in c.rendered_voices
+            if _needs_translation(c, session.target_lang)
+            or (not c.audio_analyzed and voice not in c.rendered_voices)
         ]
         if needs_analysis:
             prev_meta = {
@@ -1757,6 +1911,9 @@ async def process_cue_range(
         text_en = (cue.english_text or "").strip()
         if not text_en or not any(ch.isalnum() for ch in text_en):
             cue.rendered_voices.add(voice_key)
+            return
+        # Never send untranslated non-Latin text (Chinese, Hindi, etc.) to an English TTS voice
+        if session.target_lang == "en" and _has_non_latin(cue.source_text) and _has_non_latin(text_en):
             return
         is_f = cue.gender.startswith("f")
         if voice == "auto_pair":
@@ -1846,7 +2003,12 @@ async def rolling_worker(session: VideoSession):
                     break
 
             near_gap = None
-            if GAP_FILL_ENABLED and not session.is_audio_fallback:
+            gap_fill_allowed = (
+                GAP_FILL_ENABLED
+                and not session.is_audio_fallback
+                and not session.language_code.lower().startswith("en")
+            )
+            if gap_fill_allowed:
                 # Only prioritize near-term gaps once the immediate next cues are already rendered
                 immediate_ready = all(
                     voice_key in session.cues[i].rendered_voices
@@ -1862,7 +2024,7 @@ async def rolling_worker(session: VideoSession):
                 slice_dur = min(GAP_FILL_MAX_SECONDS, (gap_end - gap_start) + 0.6)
                 try:
                     added = await transcribe_audio_chunk_with_gemini(
-                        session, slice_start, slice_dur
+                        session, slice_start, slice_dur, is_gap_fill=True
                     )
                     logger.info(
                         "Gap-fill %.1f-%.1fs (%.1fs): added %d cue(s)",
@@ -1904,16 +2066,19 @@ async def rolling_worker(session: VideoSession):
                     session, current_t, current_t + LOOKAHEAD_SECONDS
                 )
                 if gap_t is not None:
+                    if _gemini_in_cooldown():
+                        await asyncio.sleep(10.0)
+                        continue
                     try:
                         await transcribe_audio_chunk_with_gemini(
                             session, gap_t, AUDIO_CHUNK_SECONDS
                         )
                     except Exception as exc:
                         logger.warning("Audio fallback chunk error: %s", exc)
-                        await asyncio.sleep(3.0)
+                        await asyncio.sleep(10.0 if _gemini_in_cooldown() else 3.0)
                 else:
                     await asyncio.sleep(1.0)
-            elif GAP_FILL_ENABLED and not session.is_audio_fallback:
+            elif gap_fill_allowed:
                 gap = _find_next_subtitle_gap(session, focus, limit)
                 if gap is not None:
                     gap_start, gap_end, gap_key = gap
@@ -1922,7 +2087,7 @@ async def rolling_worker(session: VideoSession):
                     slice_dur = min(GAP_FILL_MAX_SECONDS, (gap_end - gap_start) + 0.6)
                     try:
                         added = await transcribe_audio_chunk_with_gemini(
-                            session, slice_start, slice_dur
+                            session, slice_start, slice_dur, is_gap_fill=True
                         )
                         logger.info(
                             "Gap-fill %.1f-%.1fs (%.1fs): added %d cue(s)",
@@ -1991,6 +2156,35 @@ async def health():
         "mode": "caption-sync-v3",
         "translate_model": GEMINI_TRANSLATE_MODEL,
         "api_key_configured": bool(GEMINI_API_KEY),
+    }
+
+
+@app.get("/api/status")
+async def api_status(
+    token: Optional[str] = Query(default=None),
+    x_dub_token: Optional[str] = Header(default=None),
+):
+    check_auth(token, x_dub_token)
+    in_cd = _gemini_in_cooldown()
+    whisper_ready = WHISPER_ENABLED and not _WHISPER_FAILED
+    if GEMINI_API_KEYS and not in_cd:
+        active_engine = "Gemini AI"
+    elif whisper_ready:
+        active_engine = f"Whisper ({WHISPER_MODEL}) + Ollama/Google"
+    else:
+        active_engine = "Ollama / Google Translate"
+    return {
+        "active_engine": active_engine,
+        "gemini_keys": len(GEMINI_API_KEYS),
+        "gemini_in_cooldown": in_cd,
+        "whisper_enabled": WHISPER_ENABLED,
+        "whisper_model": WHISPER_MODEL,
+        "whisper_loaded": _WHISPER_INSTANCE is not None,
+        "whisper_failed": _WHISPER_FAILED,
+        "onnx_loaded": _GENDER_ONNX_SESSION is not None,
+        "onnx_cached": _GENDER_ONNX_PATH.is_file(),
+        "ollama_model": OLLAMA_MODEL,
+        "cookies_present": bool(YTDLP_COOKIES_FILE and Path(YTDLP_COOKIES_FILE).is_file()),
     }
 
 
@@ -2078,9 +2272,17 @@ def _score_youtube_candidate(
         chan_penalty = -30.0 if (tc in cc or cc in tc) else 40.0
 
     if target_dur > 0 and cand_dur > 0:
-        dur_penalty = min(abs(cand_dur - target_dur), 600.0) * 0.5
+        diff = abs(cand_dur - target_dur)
+        if diff <= 3.0:
+            dur_penalty = -40.0
+        elif diff <= 15.0:
+            dur_penalty = diff * 1.5
+        elif diff <= 120.0:
+            dur_penalty = 200.0 + diff
+        else:
+            dur_penalty = 800.0 + min(diff, 600.0)
     elif target_dur > 0:
-        dur_penalty = 200.0
+        dur_penalty = 250.0
     else:
         dur_penalty = 0.0
 
@@ -2202,7 +2404,7 @@ def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional
                 if s < best_score:
                     best = hit
                     best_score = s
-                if best_score < 100.0:
+                if best_score < 20.0:
                     break
         except Exception as exc:
             logger.debug("HTML search failed for %r: %s", q, exc)
@@ -2223,7 +2425,7 @@ def _resolve_youtube_sync(title: str, channel: str, duration: float) -> Optional
 
     if not best:
         return None
-    if best_score >= 4000.0:
+    if best_score >= 200.0:
         logger.warning(
             "No confident match for %r (best was %s %r score=%.1f)",
             title,
@@ -2320,7 +2522,7 @@ async def prepare_video(
                     logger.warning(
                         "Audio transcription failed for %s at %.1fs: %s",
                         session.video_id,
-                        req.start_seconds,
+                        from_seconds,
                         exc,
                     )
                     raise HTTPException(
@@ -2452,7 +2654,7 @@ async def get_cues(
                     logger.warning(
                         "Audio transcription failed for %s at %.1fs: %s",
                         session.video_id,
-                        req.start_seconds,
+                        from_seconds,
                         exc,
                     )
                     raise HTTPException(
@@ -2476,10 +2678,12 @@ async def get_cues(
         if not tts_done and offset >= 3:
             # Wait for rolling_worker to finish TTS for future cues so we don't return empty audio_url prematurely
             continue
-        mp3_exists = (
-            tts_done
-            and (CACHE_DIR / video_id / voice_key / f"{c.index}.mp3").exists()
-        )
+        mp3_path = CACHE_DIR / video_id / voice_key / f"{c.index}.mp3"
+        mp3_exists = tts_done and mp3_path.exists()
+        audio_url = ""
+        if mp3_exists:
+            ver = int(mp3_path.stat().st_mtime)
+            audio_url = f"/api/audio/{video_id}/{voice_key}/{c.index}.mp3?v={ver}"
         ready.append(
             {
                 "index": c.index,
@@ -2487,10 +2691,11 @@ async def get_cues(
                 "duration": c.duration,
                 "text_src": c.source_text,
                 "text_en": c.english_text,
-                "audio_url": f"/api/audio/{video_id}/{voice_key}/{c.index}.mp3" if mp3_exists else "",
+                "audio_url": audio_url,
             }
         )
-    return {"cues": ready, "total_cues": len(session.cues)}
+    status_hint = "quota_cooldown" if (_gemini_in_cooldown() and session.is_audio_fallback and not (WHISPER_ENABLED and not _WHISPER_FAILED)) else ""
+    return {"cues": ready, "total_cues": len(session.cues), "status_hint": status_hint}
 
 
 @app.get("/api/audio/{video_id}/{voice}/{index}.mp3")

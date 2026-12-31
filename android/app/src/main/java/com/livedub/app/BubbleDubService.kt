@@ -36,6 +36,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -59,6 +60,7 @@ class BubbleDubService : Service() {
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var captionOverlayView: View? = null
     private var captionParams: WindowManager.LayoutParams? = null
+    private var pasteOverlayView: View? = null
     private var tvBubbleCaption: TextView? = null
     private var tvBubbleStatus: TextView? = null
     private var btnBubbleStart: TextView? = null
@@ -266,10 +268,16 @@ class BubbleDubService : Service() {
                 availableTracks = emptyList()
                 layoutBubbleTrackSection?.post { layoutBubbleTrackSection?.visibility = View.GONE }
             }
+            val savedVid = historyManager.getResolvedVideo("$metaTitle|$metaChannel")
             if (YOUTUBE_ID_REGEX.matches(mediaId)) {
                 resolvedMediaKey = mediaKey
                 if (mediaId != currentVideoId) {
                     startOrSwitchVideo(mediaId, posSec)
+                }
+            } else if (!savedVid.isNullOrBlank() && YOUTUBE_ID_REGEX.matches(savedVid)) {
+                resolvedMediaKey = mediaKey
+                if (savedVid != currentVideoId) {
+                    startOrSwitchVideo(savedVid, posSec)
                 }
             } else {
                 resolveVideoFromMetadata(mediaKey, metaTitle, metaChannel, metaDurSec, posSec)
@@ -395,6 +403,8 @@ class BubbleDubService : Service() {
             mixer = audioMixer,
             onStatus = { msg ->
                 val shortMsg = when {
+                    msg.contains("quota", ignoreCase = true) -> "Quota limit..."
+                    msg.contains("loading dubbing", ignoreCase = true) -> "Wait, dubbing..."
                     msg.startsWith("Preparing") -> "Loading..."
                     msg.startsWith("Reconnecting") -> "Reconn..."
                     msg.contains("ready", ignoreCase = true) -> "LiveDub"
@@ -945,37 +955,218 @@ class BubbleDubService : Service() {
         btnBubblePasteUrl?.background = makeGradPillBg(0x4406B6D4, 0x44EC4899, 0xCC38BDF8.toInt(), r)
     }
 
+    private fun showOverlayAlert(msg: String) {
+        handler.post {
+            tvBubbleStatus?.text = msg
+            updateBubbleCaption(msg)
+            handler.postDelayed({
+                if (lastCaptionText == msg) {
+                    updateBubbleCaption("")
+                }
+            }, 2800L)
+        }
+    }
+
+    private fun dismissPasteOverlay() {
+        pasteOverlayView?.let { view ->
+            try {
+                windowManager?.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+        pasteOverlayView = null
+    }
+
     private fun pasteUrlFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val raw = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-        val vid = WatchHistoryManager.extractVideoId(raw)
-        if (vid.isNullOrBlank()) {
-            tvBubbleStatus?.post { tvBubbleStatus?.text = "No YT URL" }
-            android.widget.Toast.makeText(this, "No valid YouTube URL in clipboard", android.widget.Toast.LENGTH_SHORT).show()
-            return
-        }
-        val meta = activeController?.metadata
-        if (meta != null) {
-            val metaTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
-            val metaChannel = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim().orEmpty()
-                .ifBlank { meta.getString(MediaMetadata.METADATA_KEY_AUTHOR)?.trim().orEmpty() }
-            val metaDurSec = (meta.getLong(MediaMetadata.METADATA_KEY_DURATION) / 1000.0).coerceAtLeast(0.0)
-            resolvedMediaKey = "$metaTitle|$metaChannel|${metaDurSec.toLong()}"
-            resolvingMediaKey = ""
-        }
-        val posSec = computePositionSec(activeController?.playbackState ?: lastPlaybackState)
-        dubRequested = true
-        lastCaptionText = ""
-        updateBubbleCaption("")
-        tvBubbleStatus?.post { tvBubbleStatus?.text = "Loading..." }
-        startOrSwitchVideo(vid, posSec)
-        android.widget.Toast.makeText(this, "Switched to pasted video!", android.widget.Toast.LENGTH_SHORT).show()
-        updateStartButtonUi()
         if (drawerExpanded) {
             drawerExpanded = false
             drawerOverlayView?.visibility = View.GONE
             updateMoreButtonUi()
             updateDrawerUi()
+        }
+        showPasteUrlOverlay()
+    }
+
+    private fun showPasteUrlOverlay() {
+        dismissPasteOverlay()
+        val wm = windowManager ?: return
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = makePillBg(0xF00B1020.toInt(), 0x8838BDF8.toInt(), 16f * density)
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            text = "Paste YouTube URL"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClose = TextView(this).apply {
+            text = "✕"
+            setTextColor(0xFFCBD5E1.toInt())
+            textSize = 16f
+            setPadding(dp(8), dp(2), dp(4), dp(2))
+            setOnClickListener { dismissPasteOverlay() }
+        }
+        header.addView(titleTv)
+        header.addView(btnClose)
+        container.addView(header)
+
+        val editUrl = android.widget.EditText(this).apply {
+            hint = "https://youtu.be/..."
+            setHintTextColor(0xFF94A3B8.toInt())
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makePillBg(0x26FFFFFF, 0x44FFFFFF, 10f * density)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        container.addView(editUrl)
+
+        val errorTv = TextView(this).apply {
+            setTextColor(0xFFFCA5A5.toInt())
+            textSize = 11.5f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        container.addView(errorTv)
+
+        fun tryReadClipboard(): String {
+            return try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+
+        val btnDoPaste = TextView(this).apply {
+            text = "Paste"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = makePillBg(0x33FFFFFF, 0x55FFFFFF, 10f * density)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                val clip = tryReadClipboard()
+                if (clip.isNotBlank()) {
+                    editUrl.setText(clip)
+                    editUrl.setSelection(clip.length)
+                    errorTv.visibility = View.GONE
+                } else {
+                    errorTv.text = "Clipboard empty — long-press the box and tap Paste"
+                    errorTv.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        val btnLoad = TextView(this).apply {
+            text = "Load"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            background = makeGradPillBg(0xAA06B6D4.toInt(), 0xAAEC4899.toInt(), 0xCC38BDF8.toInt(), 10f * density)
+            setOnClickListener {
+                val raw = editUrl.text?.toString()?.trim().orEmpty()
+                val vid = WatchHistoryManager.extractVideoId(raw)
+                if (vid.isNullOrBlank()) {
+                    errorTv.text = if (raw.isBlank()) "Paste a YouTube link first" else "Not a valid YouTube URL"
+                    errorTv.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                val meta = activeController?.metadata
+                if (meta != null) {
+                    val metaTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
+                    val metaChannel = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim().orEmpty()
+                        .ifBlank { meta.getString(MediaMetadata.METADATA_KEY_AUTHOR)?.trim().orEmpty() }
+                    val metaDurSec = (meta.getLong(MediaMetadata.METADATA_KEY_DURATION) / 1000.0).coerceAtLeast(0.0)
+                    resolvedMediaKey = "$metaTitle|$metaChannel|${metaDurSec.toLong()}"
+                    resolvingMediaKey = ""
+                    if (metaTitle.isNotBlank()) {
+                        historyManager.saveResolvedVideo("$metaTitle|$metaChannel", vid)
+                    }
+                }
+                val posSec = computePositionSec(activeController?.playbackState ?: lastPlaybackState)
+                dubRequested = true
+                lastCaptionText = ""
+                updateBubbleCaption("")
+                tvBubbleStatus?.post { tvBubbleStatus?.text = "Wait, dubbing..." }
+                dismissPasteOverlay()
+                startOrSwitchVideo(vid, posSec)
+                showOverlayAlert("Loaded pasted video!")
+                updateStartButtonUi()
+            }
+        }
+
+        btnRow.addView(btnDoPaste)
+        btnRow.addView(btnLoad)
+        container.addView(btnRow)
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+            (resources.displayMetrics.widthPixels - dp(32)).coerceAtMost(dp(380)),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(90)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+        }
+
+        // Auto-fill clipboard as soon as this focused overlay window receives focus
+        container.viewTreeObserver.addOnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus && editUrl.text.isNullOrBlank()) {
+                val clip = tryReadClipboard()
+                if (clip.isNotBlank()) {
+                    editUrl.setText(clip)
+                    editUrl.setSelection(clip.length)
+                }
+            }
+        }
+
+        try {
+            wm.addView(container, params)
+            pasteOverlayView = container
+            editUrl.requestFocus()
+        } catch (_: Exception) {
+            showOverlayAlert("Could not open paste box")
         }
     }
 
@@ -1318,6 +1509,7 @@ class BubbleDubService : Service() {
             } catch (_: Exception) {
             }
         }
+        dismissPasteOverlay()
         captionOverlayView?.let { view ->
             try {
                 windowManager?.removeView(view)

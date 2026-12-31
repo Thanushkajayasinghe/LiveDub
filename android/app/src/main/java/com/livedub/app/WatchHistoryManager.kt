@@ -237,6 +237,37 @@ class WatchHistoryManager(context: Context) {
         prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
+    fun saveResolvedVideo(mediaKey: String, videoId: String) {
+        val normKey = normalizeResolveKey(mediaKey)
+        if (normKey.isBlank() || videoId.isBlank()) return
+        val obj = try {
+            JSONObject(prefs.getString(KEY_RESOLVED_MAP, "{}") ?: "{}")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        obj.put(normKey, videoId)
+        while (obj.length() > 100) {
+            val first = obj.keys().next()
+            obj.remove(first)
+        }
+        prefs.edit().putString(KEY_RESOLVED_MAP, obj.toString()).apply()
+    }
+
+    fun getResolvedVideo(mediaKey: String): String? {
+        val normKey = normalizeResolveKey(mediaKey)
+        if (normKey.isBlank()) return null
+        return try {
+            val obj = JSONObject(prefs.getString(KEY_RESOLVED_MAP, "{}") ?: "{}")
+            obj.optString(normKey, "").takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizeResolveKey(raw: String): String {
+        return raw.trim().lowercase().replace(Regex("\\s+"), " ")
+    }
+
     companion object {
         private const val PREFS_NAME = "livedub_prefs"
         private const val KEY_HISTORY = "watch_history_v1"
@@ -250,6 +281,7 @@ class WatchHistoryManager(context: Context) {
         private const val KEY_SUB_SIZE = "subtitle_size_sp"
         private const val KEY_BUBBLE_BOOST_DB = "bubble_boost_db"
         private const val KEY_TARGET_LANG = "target_lang"
+        private const val KEY_RESOLVED_MAP = "resolved_video_map"
         private const val DEFAULT_VOICE = "en-US-AndrewNeural"
         private const val MAX_HISTORY = 30
 
@@ -288,15 +320,24 @@ class WatchHistoryManager(context: Context) {
 
         fun extractVideoId(rawUrl: String): String? {
             return try {
-                val uri = Uri.parse(rawUrl.trim())
+                val trimmed = rawUrl.trim()
+                if (trimmed.isEmpty()) return null
+                // Extract URL if clipboard includes surrounding title/share text
+                val embedded = Regex("""https?://\S+""").find(trimmed)?.value ?: trimmed
+                val normalized = if (embedded.startsWith("http://") || embedded.startsWith("https://")) {
+                    embedded
+                } else {
+                    "https://$embedded"
+                }
+                val uri = Uri.parse(normalized)
                 val host = uri.host?.lowercase() ?: return null
                 when {
-                    host.contains("youtu.be") -> uri.pathSegments.firstOrNull()
-                    host.contains("youtube.com") -> {
-                        uri.getQueryParameter("v")
+                    host.contains("youtu.be") -> uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
+                    host.contains("youtube.com") || host.contains("youtube-nocookie.com") -> {
+                        uri.getQueryParameter("v")?.takeIf { it.isNotBlank() }
                             ?: uri.pathSegments.let { segs ->
                                 if (segs.size >= 2 && (segs[0] == "shorts" || segs[0] == "live" || segs[0] == "embed")) {
-                                    segs[1]
+                                    segs[1].takeIf { it.isNotBlank() }
                                 } else null
                             }
                     }
